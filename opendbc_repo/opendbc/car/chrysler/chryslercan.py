@@ -108,12 +108,13 @@ def create_lkas_command(packer, CP, apply_torque, lkas_control_bit):
   return packer.make_can_msg("LKAS_COMMAND", 0, values)
 
 
-def create_das_3(packer, acc_active, torque, decel, braking, torque_max=None, fuel_shutoff=None, gr_max_req=0, acc_available=False):
+def create_das_3(packer, acc_active, torque, decel, braking, torque_max=None, fuel_shutoff=None, gr_max_req=0, acc_available=False,
+                 counter=None, brk_prep=False, standstill=False, go=False):
   # ENGINE_TORQUE_REQUEST is absolute Nm. It is negative while coasting and while braking.
   # ACC_DECEL uses 3.9943 m/s^2 (raw 4093) as the no-brake value.
   # torque_max and fuel_shutoff follow ACC_ACTIVE while we are commanding, and both drop
-  # on a gas override (ACC stays active, the request sits near -90 Nm). ACC_STANDSTILL and ACC_GO are
-  # always 0 (the panda rejects both): a stop is held with the friction brake request alone.
+  # on a gas override (ACC stays active, the request sits near -90 Nm). ACC_STANDSTILL and ACC_GO are 0 unless
+  # given (Ram 1500 only, RAM_DT_STANDSTILL_BITS; the panda rejects them on other trucks).
   # ACC_AVAILABLE tracks cruise main. The ECM ignores torque and decel when it is 0.
   if torque_max is None:
     torque_max = bool(acc_active)
@@ -122,8 +123,8 @@ def create_das_3(packer, acc_active, torque, decel, braking, torque_max=None, fu
   values = {
     "ACC_ACTIVE": 1 if acc_active else 0,
     "ACC_AVAILABLE": 1 if acc_available else 0,
-    "ACC_STANDSTILL": 0,
-    "ACC_GO": 0,
+    "ACC_STANDSTILL": 1 if standstill else 0,
+    "ACC_GO": 1 if go else 0,
     "ENGINE_TORQUE_REQUEST": torque,
     "ENGINE_TORQUE_REQUEST_MAX": 1 if torque_max else 0,
     "ACC_DECEL": decel,
@@ -131,7 +132,17 @@ def create_das_3(packer, acc_active, torque, decel, braking, torque_max=None, fu
     "DISABLE_FUEL_SHUTOFF": 1 if fuel_shutoff else 0,
     "GR_MAX_REQ": gr_max_req,
   }
-  return packer.make_can_msg("DAS_3", 0, values)
+  # Ram 1500 only: brake prefill copied from the DASM (the panda allows it only while the DASM sets it).
+  if brk_prep:
+    values["ACC_BRK_PREP"] = 1
+  if counter is None:
+    return packer.make_can_msg("DAS_3", 0, values)
+  # COUNTER given: send it, then point the packer at the next value. (The packer keeps an explicitly set counter
+  # as the next one to use, which would repeat it on the following frame.)
+  values["COUNTER"] = counter
+  msg = packer.make_can_msg("DAS_3", 0, values)
+  packer.counters[msg[0]] = (counter + 1) % 16
+  return msg
 
 
 def create_das_4(packer, acc_state, set_speed, icon=None):
@@ -151,6 +162,93 @@ def create_das_4(packer, acc_state, set_speed, icon=None):
     values["ACC_HUD_MODE"] = icon >> 2
     values["ACC_DISTANCE_CONFIG_2"] = icon & 0x3
     values["SPEED_DIGITAL"] = 0xFE
+  return packer.make_can_msg("DAS_4", 0, values)
+
+
+# Every DAS_4 signal: the DBC names every bit (spares included), so a copy built from them is the frame bit for bit.
+DAS_4_SIGNALS = ("ACC_SET_SPEED_KPH", "ACC_SET_SPEED_MPH", "ACC_DISTANCE_CONFIG_1", "ACC_DISTANCE_CONFIG_2", "ACC_HUD_MODE",
+                 "SPEED_DIGITAL", "ACC_STATE", "FCW_OFF", "FCW_ERROR", "FCW_BRAKE_ENABLED", "FCW_BRAKE_DISABLED",
+                 "ACC_FAULTED", "DAS_4_SPARE_2", "DAS_4_SPARE_28", "ACC_LEAD_SHOWN", "DAS_4_SPARE_31", "DAS_4_SPARE_32",
+                 "DAS_4_SPARE_39", "DAS_4_SPARE_44", "DAS_4_SPARE_48", "DAS_4_SPARE_51")
+
+
+def ram_dt_distance_setting(dasm):
+  """Follow-distance setting 0 (closest) - 3 (farthest) from a DASM DAS_4, or None with ACC off.
+
+  Byte 5 low nibble (ACC_HUD_MODE << 2 | ACC_DISTANCE_CONFIG_2) is the cluster ACC icon: 1 off, 2 + setting ready,
+  8 + setting engaged without a lead, 12 + setting engaged with one (owner's 1500 drives).
+  """
+  icon = int(dasm["ACC_HUD_MODE"]) * 4 + int(dasm["ACC_DISTANCE_CONFIG_2"])
+  if 2 <= icon <= 5:
+    return icon - 2
+  if icon >= 8:
+    return icon & 3
+  return None
+
+
+# Ram 1500 long: openpilot's follow personality follows the truck's own distance setting (the cluster bars), so
+# both wheel buttons work and the comma matches the cluster. Settings 0-3 (closest-farthest) measured on the
+# owner's truck at 0.99 / 1.31 / 1.57 / 2.03 s; openpilot's personalities follow at 1.25 / 1.45 / 1.75 s.
+# Setting -> openpilot leadDistanceBars (personality + 1): 0, 1 -> aggressive; 2 -> standard; 3 -> relaxed.
+# truck setting -> openpilot bars (personality + 1): Aggressive, Standard Close (standard), Standard, Relaxed.
+# The follow gap itself comes from the truck's setting (CarStateSP.followDistanceSetting), all four distinct.
+RAM_DT_SETTING_TO_BARS = {0: 1, 1: 2, 2: 2, 3: 3}
+
+
+class RamDtPersonalitySync:
+  """Steps openpilot's personality to the truck's setting with gapAdjustCruise releases.
+
+  selfdrived steps the personality down by one (wrapping) per gapAdjustCruise release, so going from bars c to
+  bars t takes (c - t) % 3 releases. All of them go out on consecutive frames, so one step "farther" (two steps
+  down) shows as a single change on screen, not two half a second apart (route 00000d68). Then it waits
+  WAIT_FRAMES for the new personality to come back through carControl (hudControl.leadDistanceBars) before
+  deciding again, so it never overshoots."""
+  WAIT_FRAMES = 50  # 0.5 s at 100 Hz
+
+  def __init__(self):
+    self.frame = 0
+    self.last_emit = -self.WAIT_FRAMES
+    self.pending = 0
+
+  def update(self, setting, op_bars) -> bool:
+    self.frame += 1
+    if self.pending > 0:
+      self.pending -= 1
+      self.last_emit = self.frame
+      return True
+    if setting is None or not op_bars or op_bars not in (1, 2, 3):
+      return False
+    target = RAM_DT_SETTING_TO_BARS[setting]
+    if op_bars == target:
+      return False
+    if self.frame - self.last_emit < self.WAIT_FRAMES:
+      return False
+    self.pending = (op_bars - target) % 3 - 1  # releases still to send after this one
+    self.last_emit = self.frame
+    return True
+
+
+def create_das_4_copy_ram_dt(packer, dasm, engaged, lead_distance, set_speed):
+  """Ram 1500 long: openpilot's copy of one DASM DAS_4 frame (`dasm`: its DAS_4_SIGNALS values).
+
+  Not engaged, ACC off at the DASM, or the DASM itself showing ACC engaged: the frame as the DASM sent it.
+  Engaged: what the DASM itself sends while its ACC is engaged
+  (ACC_STATE 4; with a lead: ACC_LEAD_SHOWN, icon 12 + setting and the lead distance in m in byte 7; without:
+  icon 8 + setting and 0xFE), with openpilot's set speed and lead. The FCW fields and every other bit stay the
+  DASM's, and the panda checks that they do.
+  """
+  values = {sig: dasm[sig] for sig in DAS_4_SIGNALS}
+  setting = ram_dt_distance_setting(dasm)
+  # A frame where the DASM's own ACC shows engaged is passed on as it is (the panda allows no change to it).
+  if engaged and setting is not None and dasm["ACC_STATE"] != 4:
+    icon = (12 if lead_distance is not None else 8) + setting
+    values["ACC_STATE"] = 4
+    values["ACC_LEAD_SHOWN"] = int(lead_distance is not None)
+    values["ACC_HUD_MODE"] = icon >> 2
+    values["ACC_DISTANCE_CONFIG_2"] = icon & 3
+    values["ACC_SET_SPEED_KPH"] = _display_speed(set_speed, CV.MS_TO_KPH)
+    values["ACC_SET_SPEED_MPH"] = _display_speed(set_speed, CV.MS_TO_MPH)
+    values["SPEED_DIGITAL"] = 0xFE if lead_distance is None else int(min(max(round(lead_distance), 0), 250))
   return packer.make_can_msg("DAS_4", 0, values)
 
 
@@ -205,7 +303,7 @@ CRUISE_BUTTON_SET_SIGNALS = ("ACC_Accel", "ACC_Decel", "ACC_Resume")
 
 
 def create_cruise_buttons_mirror(packer, cruise_msg, bus, real, cancel=False):
-  """Copy of a real wheel-button frame for the stock ACC module, with SET cleared (Ram HD long).
+  """Copy of a real wheel-button frame for the stock ACC module, with SET cleared (Ram HD and 1500 long).
 
   The panda does not forward the wheel buttons to the stock module in this mode. `real` holds the
   signal values of one real frame, as parsed (CRUISE_BUTTON_SIGNALS). The copy keeps the real

@@ -24,6 +24,8 @@ from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_cap
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
+from openpilot.sunnypilot.selfdrive.car.shared_comma import alpha_long_for, apply_inpath_radar_flag, enhanced_bsm_options
+from openpilot.sunnypilot.selfdrive.car.ram_uturn_fix import apply_uturn_fix_flag
 
 REPLAY = "REPLAY" in os.environ
 
@@ -98,7 +100,8 @@ class Car:
         if len(can.can) > 0:
           break
 
-      alpha_long_allowed = self.params.get_bool("AlphaLongitudinalEnabled")
+      alpha_long_param = self.params.get_bool("AlphaLongitudinalEnabled")
+      alpha_long_allowed = lambda candidate: alpha_long_for(candidate, alpha_long_param)  # noqa: E731
 
       cached_params = None
       cached_params_raw = self.params.get("CarParamsCache")
@@ -107,11 +110,13 @@ class Car:
           cached_params = _cached_params
 
       fixed_fingerprint = (self.params.get("CarPlatformBundle") or {}).get("platform", None)
-      init_params_list_sp = sunnypilot_interfaces.initialize_params(self.params)
+      init_params_list_sp = enhanced_bsm_options(sunnypilot_interfaces.initialize_params(self.params))
 
       self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params,
                         fixed_fingerprint, init_params_list_sp, is_release_sp)
       sunnypilot_interfaces.setup_interfaces(self.CI, self.params)
+      apply_inpath_radar_flag(self.CI.CP, self.CI.CP_SP)
+      apply_uturn_fix_flag(self.CI.CP, self.CI.CP_SP)
       self.RI = interfaces[self.CI.CP.carFingerprint].RadarInterface(self.CI.CP, self.CI.CP_SP)
       self.CP = self.CI.CP
       self.CP_SP = self.CI.CP_SP
@@ -209,6 +214,7 @@ class Car:
       self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
 
     self.v_cruise_helper.update_speed_limit_assist(self.is_metric, self.sm['longitudinalPlanSP'])
+    self.v_cruise_helper.toyota_pcm_status = int(getattr(self.CI.CS, "pcm_acc_status", 0) or 0)
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)
     if self.sm['carControl'].enabled and not self.CC_prev.enabled:
       # Use CarState w/ buttons from the step selfdrived enables on

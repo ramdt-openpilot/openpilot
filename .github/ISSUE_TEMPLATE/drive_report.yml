@@ -1,0 +1,57 @@
+name: Drive report
+description: Something odd (or good) on a drive with this alpha
+title: "[Drive] "
+body:
+  - type: markdown
+    attributes:
+      value: >
+        **This report is public.** A public drive link shows the drive's video, its GPS track (which can include your home)
+        and the vehicle's VIN to anyone who opens it. If you'd rather not share that, leave the link out.
+
+  - type: input
+    id: car
+    attributes:
+      label: Car
+      description: Year, model and engine
+      placeholder: 2021 Ram 1500, 5.7 Hemi eTorque
+    validations:
+      required: true
+
+  - type: input
+    id: route
+    attributes:
+      label: Drive link
+      description: From comma connect, set to public, with all logs uploaded. Without comma prime, drives are only kept for 3 days.
+      placeholder: https://connect.comma.ai/a1b2c3d4e5f6a7b8/00000123--0123456789
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and when in the drive?
+      description: What it did, what you expected, and the time into the drive. Say if you tapped the bookmark or had to take over.
+      placeholder: "About 12 minutes in (bookmarked): stopped behind a car at a light, then crept forward before the car moved."
+    validations:
+      required: true
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is it about?
+      multiple: true
+      options:
+        - Braking or stopping
+        - Following distance
+        - Acceleration
+        - Stop signs or lights
+        - Steering
+        - Dash or alerts
+        - Install or settings
+        - It worked well
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Build
+      description: The commit shown in Settings, Software

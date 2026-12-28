@@ -454,6 +454,8 @@ struct BackupManagerSP @0xf98d843bfd7004a3 {
 
 struct CarStateSP @0xb86e6369214c01c8 {
   speedLimit @0 :Float32;
+  followDistanceSetting @1 :UInt8;  # Ram 1500 long: the truck's follow setting 1 (closest) - 4, 0 unknown/ACC off
+  driveMode @2 :UInt8;  # Toyota Camry: the car's drive mode, 0 unknown, 1 Eco, 2 Normal, 3 Sport
 }
 
 struct LiveMapDataSP @0xf416ec09499d9d19 {

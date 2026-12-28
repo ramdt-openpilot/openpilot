@@ -167,3 +167,5 @@ class CarControlSP:
 @auto_dataclass
 class CarStateSP:
   speedLimit: float = auto_field()
+  followDistanceSetting: int = auto_field()  # Ram 1500 long: the truck's follow setting 1 (closest) - 4, 0 unknown/ACC off
+  driveMode: int = auto_field()  # Toyota Camry: the car's drive mode, 0 unknown, 1 Eco, 2 Normal, 3 Sport

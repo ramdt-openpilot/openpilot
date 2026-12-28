@@ -15,6 +15,7 @@ from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
 
 from openpilot.sunnypilot.selfdrive.ui.quiet_mode import QuietMode
+from openpilot.sunnypilot.selfdrive.ui.volume_floor import RELOAD_S, apply_floor, read_volume_floor
 
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
@@ -82,7 +83,9 @@ class Soundd(QuietMode):
     self.load_sounds()
 
     self.current_alert = AudibleAlert.none
-    self.current_volume = MIN_VOLUME
+    self.volume_floor = read_volume_floor()
+    self.volume_floor_t = time.monotonic()
+    self.current_volume = apply_floor(MIN_VOLUME, self.volume_floor)
     self.current_sound_frame = 0
 
     self.ramp_start_volume = MIN_VOLUME
@@ -171,7 +174,7 @@ class Soundd(QuietMode):
 
   def calculate_volume(self, weighted_db):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
-    return math.pow(VOLUME_BASE, (np.clip(volume, MIN_VOLUME, MAX_VOLUME) - 1))
+    return apply_floor(math.pow(VOLUME_BASE, (np.clip(volume, MIN_VOLUME, MAX_VOLUME) - 1)), getattr(self, "volume_floor", 0.0))
 
   @retry(attempts=10, delay=3)
   def get_stream(self, sd):
@@ -195,6 +198,9 @@ class Soundd(QuietMode):
         sm.update(0)
 
         self.load_param()
+        if time.monotonic() - self.volume_floor_t > RELOAD_S:
+          self.volume_floor = read_volume_floor()
+          self.volume_floor_t = time.monotonic()
 
         # freeze volume during alerts to avoid mic feedback increasing volume
         if sm.updated['soundPressure']:

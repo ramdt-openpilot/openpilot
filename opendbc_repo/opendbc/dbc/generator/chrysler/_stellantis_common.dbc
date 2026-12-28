@@ -105,6 +105,15 @@ BO_ 501 DAS_4: 8 XXX
  SG_ FCW_BRAKE_ENABLED : 29|1@0+ (1,0) [0|1] "" XXX
  SG_ FCW_BRAKE_DISABLED : 47|1@0+ (1,0) [0|1] "" XXX
  SG_ ACC_FAULTED : 50|1@0+ (1,0) [0|1] "" XXX
+ SG_ DAS_4_SPARE_2 : 2|6@1+ (1,0) [0|63] "" XXX
+ SG_ DAS_4_SPARE_28 : 28|1@1+ (1,0) [0|1] "" XXX
+ SG_ ACC_LEAD_SHOWN : 30|1@1+ (1,0) [0|1] "" XXX
+ SG_ DAS_4_SPARE_31 : 31|1@1+ (1,0) [0|1] "" XXX
+ SG_ DAS_4_SPARE_32 : 32|4@1+ (1,0) [0|15] "" XXX
+ SG_ DAS_4_SPARE_39 : 39|1@1+ (1,0) [0|1] "" XXX
+ SG_ DAS_4_SPARE_44 : 44|3@1+ (1,0) [0|7] "" XXX
+ SG_ DAS_4_SPARE_48 : 48|2@1+ (1,0) [0|3] "" XXX
+ SG_ DAS_4_SPARE_51 : 51|5@1+ (1,0) [0|31] "" XXX
 
 BO_ 544 EPS_2: 8 XXX
  SG_ LKAS_STATE : 23|4@0+ (1,0) [0|15] "" XXX

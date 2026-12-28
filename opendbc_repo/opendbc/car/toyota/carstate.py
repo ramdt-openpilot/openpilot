@@ -24,6 +24,8 @@ TEMP_STEER_FAULTS = (0, 9, 11, 21, 25)
 # - prolonged high driver torque: 17 (permanent)
 PERM_STEER_FAULTS = (3, 17)
 
+SDSU_MIN_FREQ = 10.0  # Hz the parser expects from the SmartDSU heartbeat: missing after 10 periods = 1 s
+
 
 class CarState(CarStateBase, CarStateExt):
   def __init__(self, CP, CP_SP):
@@ -81,6 +83,11 @@ class CarState(CarStateBase, CarStateExt):
     else:
       ret.gasPressed = cp.vl["PCM_CRUISE"]["GAS_RELEASED"] == 0
       can_gear = int(cp.vl["GEAR_PACKET"]["GEAR"])
+      if self.CP.carFingerprint == CAR.TOYOTA_CAMRY:
+        # Drive mode button (2018 Camry, routes 00000d7a/00000d76): Eco = ECON_ON (byte 5 bit 0), Sport = byte 6 bit 7
+        # (SPORT_ON_2, as on the TSS2 cars; SPORT_ON at bit 2 never changes on this car). The planner scales accel by it.
+        gear_packet = cp.vl["GEAR_PACKET"]
+        ret_sp.driveMode = 1 if gear_packet["ECON_ON"] else 3 if gear_packet["SPORT_ON_2"] else 2
       if not self.CP.flags & ToyotaFlags.DISABLE_RADAR.value:
         ret.stockAeb = bool(cp_acc.vl["PRE_COLLISION"]["PRECOLLISION_ACTIVE"] and cp_acc.vl["PRE_COLLISION"]["FORCE"] < -1e-5)
 
@@ -218,6 +225,12 @@ class CarState(CarStateBase, CarStateExt):
     pt_messages = [
       ("BLINKERS_STATE", float('nan')),
     ]
+    if CP.carFingerprint == CAR.TOYOTA_CAMRY and CP_SP.flags & ToyotaFlagsSP.SMART_DSU and not CP_SP.flags & ToyotaFlagsSP.RADAR_CAN_FILTER:
+      # The SmartDSU heartbeat (~33 Hz) was learned at its own rate, so any 0.3 s pause was a CAN error and an immediate
+      # disable; route 00000d81 had pauses of 0.36 and 0.42 s while everything it forwards arrived on time. Only the
+      # follow-distance button is read from it: count it as missing after 1 s, which still catches a dead SmartDSU.
+      pt_messages.append(("SDSU", SDSU_MIN_FREQ))
+    CarStateExt.get_parser(CP, CP_SP, pt_messages)
 
     cam_messages = [
       ("RSA1", 0),

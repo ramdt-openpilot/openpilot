@@ -353,6 +353,14 @@ typedef struct {
   bool volkswagen_brake_pedal_switch;
   bool volkswagen_brake_pressure_detected;
 
+  // Ram 1500 longitudinal, see modes/chrysler.h
+  bool chrysler_stock_aeb;                  // DASM emergency brake request latched: its DAS_3 is forwarded
+  uint8_t chrysler_stock_brk_prep_frames;   // DASM frames left in which openpilot's DAS_3 may copy ACC_BRK_PREP
+  uint8_t chrysler_das3_missed;             // DASM DAS_3 frames since openpilot's last allowed DAS_3
+  uint8_t chrysler_stock_das4[2][8];        // the DASM's last two DAS_4 frames
+  uint8_t chrysler_stock_das4_count;
+  uint8_t chrysler_das4_missed;             // DASM DAS_4 frames since openpilot's last allowed copy
+
   // sunnypilot
   int gas_interceptor_prev;
 
@@ -406,6 +414,7 @@ typedef struct {
   bool toyota_alt_brake;
   bool toyota_stock_longitudinal;
   bool toyota_lta;
+  bool toyota_enhanced_bsm;
   int toyota_dbc_eps_torque_factor;   // conversion factor for STEER_TORQUE_EPS in %: see dbc file
 
   bool volkswagen_longitudinal;

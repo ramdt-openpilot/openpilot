@@ -7,7 +7,7 @@ from opendbc.car.chrysler.carstate import CarState
 from opendbc.car.chrysler.radar_interface import RadarInterface
 from opendbc.car.chrysler.values import CAR, CUSW_CARS, RAM_HD, RAM_DT, RAM_CARS, CarControllerParams, ChryslerFlags, ChryslerSafetyFlags
 from opendbc.car.interfaces import CarInterfaceBase
-from opendbc.sunnypilot.car.chrysler.values_ext import ChryslerFlagsSP, ChryslerSafetyFlagsSP
+from opendbc.sunnypilot.car.chrysler.values_ext import ChryslerFlagsSP, ChryslerSafetyFlagsSP, ram_dt_lkas_arm_speed
 
 
 class CarInterface(CarInterfaceBase):
@@ -26,8 +26,12 @@ class CarInterface(CarInterfaceBase):
       # Launch: below 30 mph (13.4 m/s) the cap is raised to LAUNCH_ACCEL_MAX (1.4 m/s^2 to 6 m/s, fading
       # linearly to the line cap at 13.4 m/s), because the speed-based torque map needs far less than 720 Nm
       # there (192-358 Nm at the cap). Above 30 mph the line cap is unchanged. Braking min is unchanged.
+      # Ram 1500 (DT) has its own torque map and a flat cap, ACCEL_MAX_RAM_DT; the HD launch cap does not apply.
       accel_max = (p.MAX_TORQUE_CMD - p.TORQUE_OFFSET) / p.TORQUE_FROM_ACCEL
-      accel_max = max(accel_max, float(np.interp(current_speed, p.LAUNCH_ACCEL_BP, p.LAUNCH_ACCEL_MAX)))
+      if CP.carFingerprint in RAM_DT:
+        accel_max = p.ACCEL_MAX_RAM_DT
+      else:
+        accel_max = max(accel_max, float(np.interp(current_speed, p.LAUNCH_ACCEL_BP, p.LAUNCH_ACCEL_MAX)))
       return p.ACCEL_MIN, accel_max
     return p.ACCEL_MIN, p.ACCEL_MAX
 
@@ -129,9 +133,7 @@ class CarInterface(CarInterfaceBase):
     if candidate == CAR.RAM_1500_5TH_GEN:
       if stock_cp.minSteerSpeed != 0.:
         stock_cp.minSteerSpeed = 0.5
-      stock_cp.minEnableSpeed = 14.5
-      if any(fw.ecu == 'eps' and fw.fwVersion in (b"68273275AF", b"68273275AG", b"68312176AE", b"68312176AG",) for fw in car_fw):
-        stock_cp.minEnableSpeed = 0.
+      stock_cp.minEnableSpeed = ram_dt_lkas_arm_speed(car_fw)
 
     if candidate == CAR.RAM_HD_5TH_GEN:
       stock_cp.dashcamOnly = False

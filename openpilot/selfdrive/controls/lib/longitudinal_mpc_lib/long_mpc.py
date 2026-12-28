@@ -249,6 +249,8 @@ def gen_long_ocp():
 
 class LongitudinalMpc:
   def __init__(self, dt=DT_MDL):
+    self.relaxed_t_follow = None  # Ram 1500 long sets the relaxed follow time
+    self.t_follow_override = None  # Ram 1500 long: follow time from the truck's distance setting, each update
     self.dt = dt
     # Ram HD only (set by LongitudinalPlannerSP): fade the stop distance to 0 while moving.
     self.fade_stop_distance = False
@@ -367,6 +369,10 @@ class LongitudinalMpc:
 
   def update(self, modelV2, radarstate, personality=log.LongitudinalPersonality.standard):
     t_follow = get_T_FOLLOW(personality)
+    if self.t_follow_override is not None:
+      t_follow = self.t_follow_override  # Ram 1500 long (lead_follow_priority.py)
+    elif personality == log.LongitudinalPersonality.relaxed and self.relaxed_t_follow is not None:
+      t_follow = self.relaxed_t_follow  # Ram 1500 long (lead_follow_priority.py)
 
     lead_xv_0 = self.process_lead(modelV2.leadsV3[0] if modelV2 is not None else None, radarstate.leadOne)
     lead_xv_1 = self.process_lead(modelV2.leadsV3[1] if modelV2 is not None else None, radarstate.leadTwo)

@@ -74,6 +74,19 @@ typedef struct {
 } ChryslerAddrs;
 
 static bool chrysler_longitudinal = false;
+// Ram 1500 long state lives in SafetyState (declarations.h) so each redundant safety copy keeps its own.
+// safety.chrysler_stock_aeb: the DASM's emergency brake request rides in its own DAS_3, the message openpilot replaces.
+// Set from the DASM's DAS_3 (bus 2); while set, that DAS_3 is forwarded to the truck and openpilot's is blocked.
+// Latched: it stays set until the DASM's request is fully off, so a hold or taper after the emergency frames
+// (anything milder than the signature) still reaches the truck instead of being cut off mid-event.
+// safety.chrysler_stock_brk_prep_frames: DASM frames left in which openpilot's DAS_3 may copy the DASM's ACC_BRK_PREP (brake prefill).
+// Reloaded on every DASM frame with the bit set; the hold covers openpilot frames built just before it cleared.
+// safety.chrysler_das3_missed: DASM DAS_3 frames received since openpilot's last allowed DAS_3. openpilot sends one every 20 ms
+// whenever it runs, engaged or not. At CHRYSLER_DAS3_SILENT the DASM's DAS_3 is forwarded again (the truck is never
+// left without a DAS_3 if openpilot stops or its frames are refused) and openpilot's gas/brake ends.
+// safety.chrysler_stock_das4/_count: the DASM's last two DAS_4 frames (cluster ACC display, FCW fields). openpilot sends a copy of each,
+// changed only in the engaged state, icon, set speed and lead distance; the copy must match one of these two.
+// safety.chrysler_das4_missed: DASM DAS_4 frames since openpilot's last allowed copy. At CHRYSLER_DAS4_SILENT the DASM's DAS_4 is forwarded again.
 // Driver cruise buttons are on bus 0. Ram HD trucks use either 0x23A or 0x23B.
 static uint32_t chrysler_cruise_button_addr = 0U;
 
@@ -142,6 +155,14 @@ static const ChryslerAddrs *chrysler_get_addrs(void) {
 #define CHRYSLER_DECEL_MIN        2559
 #define CHRYSLER_DECEL_MAX        3275
 #define CHRYSLER_DECEL_INACTIVE   4093
+// Emergency signature in the DASM's DAS_3, from the one recorded 1500 event (route 00000d62, 2026-12-09):
+// ACC_DECEL_REQ 4 then 3 (stock ACC only ever uses 0 or 1, in 2.76M fleet frames and both owner drives),
+// ACC_DECEL -12.0 then -9.0 m/s^2 (stock ACC never went below -3.98). Any one of these counts:
+//   ACC_DECEL_REQ > 1, ACC_DECEL below -5.0 m/s^2, or COLLISION_BRK_PREP (never seen set, kept as a backstop).
+#define CHRYSLER_AEB_DECEL_RAW    2252  // (-5.0 + 16) / 0.004885
+#define CHRYSLER_BRK_PREP_HOLD    3U    // DASM DAS_3 frames (20 ms each)
+#define CHRYSLER_DAS3_SILENT      5U    // DASM DAS_3 frames (20 ms each) without one of openpilot's: hand back
+#define CHRYSLER_DAS4_SILENT      3U    // DASM DAS_4 frames (60 ms each) without one of openpilot's copies: hand back
 // DAS_5 on this 2020 HD: wheel torque inactive is raw 0 (bytes 4-5 = 00 00),
 // which decodes to -7767 Nm. FCW idle is FCW_STATE=1, FCW_DISTANCE=3 (byte 0 = 0x1C).
 // Counter stays 0 and the last byte stays 0xFF. There is no Chrysler CRC on DAS_5.
@@ -156,6 +177,19 @@ static uint8_t chrysler_get_counter(const CANPacket_t *msg) {
 }
 
 static void chrysler_rx_hook(const CANPacket_t *msg) {
+  if (chrysler_longitudinal && (safety_setup.chrysler_platform == CHRYSLER_RAM_DT) && msg_matches(msg, CHRYSLER_RAM_DT_DAS_4, 2U)) {
+    for (int i = 0; i < 8; i++) {
+      safety.chrysler_stock_das4[1][i] = safety.chrysler_stock_das4[0][i];
+      safety.chrysler_stock_das4[0][i] = msg->data[i];
+    }
+    if (safety.chrysler_stock_das4_count < 2U) {
+      safety.chrysler_stock_das4_count++;
+    }
+    if (safety.chrysler_das4_missed < 255U) {
+      safety.chrysler_das4_missed++;
+    }
+  }
+
   // Measured EPS torque
   if (msg_matches(msg, chrysler_get_addrs()->EPS_2, 0U)) {
     int torque_meas_new = from_offset(GET_BYTES_BE(msg, 4, 2) & 0x7FFU, 1024);
@@ -168,6 +202,41 @@ static void chrysler_rx_hook(const CANPacket_t *msg) {
   const unsigned int das_3_bus = (safety_setup.chrysler_platform == CHRYSLER_PACIFICA) ? 0U : 2U;
   if (msg_matches(msg, chrysler_get_addrs()->DAS_3, das_3_bus)) {
     safety.acc_main_on = GET_BIT(msg, 20U);
+    if (chrysler_longitudinal && (safety_setup.chrysler_platform == CHRYSLER_RAM_DT)) {
+      const uint8_t stock_decel_req = (uint8_t)((msg->data[4] >> 4) & 0x7U);
+      const int stock_decel = ((msg->data[2] & 0x0FU) << 8) | msg->data[3];
+      const bool stock_collision_prep = GET_BIT(msg, 48U);
+      const bool stock_emergency = (stock_decel_req > 1U) || (stock_decel < CHRYSLER_AEB_DECEL_RAW) ||
+                                   stock_collision_prep;
+      // Fully off: no brake request and the no-brake value (raw 4093, or above it).
+      const bool stock_request_off = (stock_decel_req == 0U) && (stock_decel >= CHRYSLER_DECEL_INACTIVE) &&
+                                     !stock_collision_prep;
+      if (stock_emergency) {
+        safety.chrysler_stock_aeb = true;
+      } else if (stock_request_off) {
+        safety.chrysler_stock_aeb = false;
+      } else {
+        // a milder request after the emergency: keep forwarding the DASM until it lets go
+      }
+      if (safety.chrysler_das3_missed < 255U) {
+        safety.chrysler_das3_missed++;
+      }
+      if (safety.chrysler_das3_missed >= CHRYSLER_DAS3_SILENT) {
+        exit_controls();
+      }
+      if (GET_BIT(msg, 49U)) {
+        safety.chrysler_stock_brk_prep_frames = CHRYSLER_BRK_PREP_HOLD;
+      } else if (safety.chrysler_stock_brk_prep_frames > 0U) {
+        safety.chrysler_stock_brk_prep_frames--;
+      } else {
+        // no prefill from the DASM
+      }
+      // Like stock ACC, which drops out after its emergency brake: openpilot gas/brake ends and needs the
+      // driver to re-engage (Resume, Set+ or Set-). MADS lateral (controls_allowed_lateral) is not touched.
+      if (safety.chrysler_stock_aeb) {
+        exit_controls();
+      }
+    }
     if (!chrysler_longitudinal) {
       bool cruise_engaged = GET_BIT(msg, 21U);
       pcm_cruise_check(cruise_engaged);
@@ -187,6 +256,7 @@ static void chrysler_rx_hook(const CANPacket_t *msg) {
         exit_controls();
       }
 
+      // cruise_button_prev is the shared int from safety.h: compare as int (MISRA 10.4).
       const bool falling_enable = !cancel &&
                                   (cruise_button != safety.cruise_button_prev) &&
                                   ((safety.cruise_button_prev == CHRYSLER_BTN_ACCEL) ||
@@ -229,6 +299,39 @@ static void chrysler_rx_hook(const CANPacket_t *msg) {
       safety.mads_button_press = GET_BIT(msg, 57U) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
     }
   }
+}
+
+// Ram 1500 long: is `msg` an allowed copy of the DASM DAS_4 frame `s`? Bytes 0 and 6, byte 3 but bit 6, byte 4 but
+// ACC_STATE and the byte 5 high nibble (FCW_BRAKE_DISABLED among them) are always the DASM's. A copy that shows ACC
+// engaged while the DASM's frame does not may change only ACC_STATE (to 4), the set speeds (bytes 1-2) and the lead
+// display, as the DASM sends it engaged: with a lead, byte 3 bit 6 set, icon 12 + the DASM's distance setting and
+// the distance in byte 7; without, bit 6 clear, icon 8 + setting and byte 7 0xFE. Only while openpilot is engaged.
+// Any other copy is the DASM's frame unchanged.
+static bool chrysler_das4_copy_of(const CANPacket_t *msg, const uint8_t s[8]) {
+  bool ok = (msg->data[0] == s[0]) && (msg->data[6] == s[6]) && ((msg->data[3] & 0xBFU) == (s[3] & 0xBFU)) &&
+            ((msg->data[4] & 0x8FU) == (s[4] & 0x8FU)) && ((msg->data[5] & 0xF0U) == (s[5] & 0xF0U));
+  const uint8_t state = (msg->data[4] >> 4) & 0x7U;
+  const uint8_t stock_state = (s[4] >> 4) & 0x7U;
+  if ((state == 4U) && (stock_state != 4U)) {
+    const uint8_t stock_icon = s[5] & 0x0FU;
+    const uint8_t icon = msg->data[5] & 0x0FU;
+    bool setting_known = true;
+    uint8_t setting = 0U;
+    if ((stock_icon >= 2U) && (stock_icon <= 5U)) {
+      setting = stock_icon - 2U;
+    } else if (stock_icon >= 8U) {
+      setting = stock_icon & 0x3U;
+    } else {
+      setting_known = false;  // ACC off (icon 1): nothing to show engaged
+    }
+    const bool lead_shown = GET_BIT(msg, 30U);
+    ok = ok && safety.controls_allowed && setting_known &&
+         ((lead_shown && (icon == (12U + setting))) || (!lead_shown && (icon == (8U + setting)) && (msg->data[7] == 0xFEU)));
+  } else {
+    ok = ok && (msg->data[1] == s[1]) && (msg->data[2] == s[2]) && (msg->data[3] == s[3]) &&
+         (msg->data[4] == s[4]) && (msg->data[5] == s[5]) && (msg->data[7] == s[7]);
+  }
+  return ok;
 }
 
 static bool chrysler_tx_hook(const CANPacket_t *msg) {
@@ -307,15 +410,32 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
     const bool gas_override = safety.controls_allowed && safety.gas_pressed && !get_longitudinal_allowed();
 
     bool violation = false;
+    // Ram 1500: the DASM's emergency DAS_3 is being forwarded. Nothing of ours may compete with it.
+    violation |= safety.chrysler_stock_aeb;
     violation |= (msg->data[2] & 0x40U) != 0U;   // unused bit 22
-    violation |= GET_BIT(msg, 5U);               // ACC_STANDSTILL, never observed
-    violation |= GET_BIT(msg, 6U);               // ACC_GO, never observed
+    const bool standstill_bit = GET_BIT(msg, 5U);  // ACC_STANDSTILL
+    const bool go_bit = GET_BIT(msg, 6U);          // ACC_GO
+    if (safety_setup.chrysler_platform == CHRYSLER_RAM_DT) {
+      // Ram 1500, as its DASM sends them (route 00000d5f, every factory-ACC stop): ACC_STANDSTILL while it holds a
+      // stop with the friction brake, ACC_GO for 0.4 s with the brake released as it drives off. Never together, and
+      // only with ACC active while openpilot may command.
+      violation |= standstill_bit && ((decel_req != 1U) || !acc_active || !get_longitudinal_allowed());
+      violation |= go_bit && ((decel_req != 0U) || !acc_active || !get_longitudinal_allowed());
+    } else {
+      violation |= standstill_bit || go_bit;     // never observed on the HD
+    }
     violation |= (msg->data[4] & 0x80U) != 0U;   // unused
     violation |= msg->data[5] != 0U;             // ACC_FAULTED
-    violation |= (msg->data[6] & 0x0FU) != 0U;   // COLLISION_BRK_PREP, ACC_BRK_PREP
+    violation |= (msg->data[6] & 0x0DU) != 0U;   // COLLISION_BRK_PREP and unused bits 50-51: never ours
+    // ACC_BRK_PREP (brake prefill, bit 49): Ram 1500 only, and only while the DASM itself asks for prefill.
+    // Owner decision 2026-12-10, for independent review: prefill readies the brakes and commands no decel.
+    const bool brk_prep = GET_BIT(msg, 49U);
+    violation |= brk_prep && ((safety_setup.chrysler_platform != CHRYSLER_RAM_DT) || (safety.chrysler_stock_brk_prep_frames == 0U));
     violation |= decel_req > 1U;
     // Stock gear limit during the hard brake was 4, and 0 the rest of the time.
     violation |= (gr_max != 0U) && (gr_max != 4U);
+    // Ram 1500: the DASM never sets the gear limit (route 00000d5f/00000d62 braking, hard stops included).
+    violation |= (safety_setup.chrysler_platform == CHRYSLER_RAM_DT) && (gr_max != 0U);
     violation |= (gr_max == 4U) && decel_inactive;
 
     if (gas_override) {
@@ -347,6 +467,22 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
     if (violation) {
       tx = false;
     }
+    if (tx && (safety_setup.chrysler_platform == CHRYSLER_RAM_DT)) {
+      safety.chrysler_das3_missed = 0U;
+    }
+  }
+
+  // Ram 1500: openpilot's DAS_4 must be a copy of one of the DASM's last two DAS_4 frames (chrysler_das4_copy_of).
+  if ((safety_setup.chrysler_platform == CHRYSLER_RAM_DT) && (msg->addr == (uint32_t)CHRYSLER_RAM_DT_DAS_4)) {
+    bool copy = false;
+    for (uint8_t i = 0U; i < safety.chrysler_stock_das4_count; i++) {
+      copy = copy || chrysler_das4_copy_of(msg, safety.chrysler_stock_das4[i]);
+    }
+    if (copy) {
+      safety.chrysler_das4_missed = 0U;
+    } else {
+      tx = false;
+    }
   }
 
   // DAS_5 wheel torque is unused. Stock inactive is raw 0 (bytes 4-5 = 00 00), not 0 Nm.
@@ -368,7 +504,8 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
 
   // DAS_4 is the cluster. Set speed is bytes 1-2. ACC_STATE on this truck is 0, 3, or 4.
   // FCW_BRAKE_DISABLED is 1 in every logged frame. FCW_BRAKE_ENABLED (byte 3) stays 0.
-  if (msg->addr == chrysler_get_addrs()->DAS_4) {
+  // Ram HD and Pacifica only: the Ram 1500's DAS_4 is a copy of the DASM's, checked above.
+  if ((safety_setup.chrysler_platform != CHRYSLER_RAM_DT) && (msg->addr == chrysler_get_addrs()->DAS_4)) {
     bool violation = false;
     violation |= msg->data[0] != 0U;
     violation |= msg->data[3] != 0U;
@@ -393,12 +530,13 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
     const bool is_accel = msg->data[0] == 0x04U;
     const bool is_decel = msg->data[0] == 0x08U;
     const bool is_resume = msg->data[0] == 0x10U;
-    // Ram HD long: the wheel buttons are not forwarded to the DASM (see the fwd block in the TX list),
-    // so openpilot re-sends every real frame with accel/decel/resume cleared. Any such frame cannot
-    // engage stock ACC (cancel, on/off, distance and idle frames pass). Frames with a SET bit set
+    // Ram HD and Ram 1500 long: the wheel buttons are not forwarded to the DASM (see the fwd block in the
+    // TX list), so openpilot re-sends every real frame with accel/decel/resume cleared. Any such frame
+    // cannot engage stock ACC (cancel, on/off, distance and idle frames pass). Frames with a SET bit set
     // follow the rules above.
-    const bool set_cleared = chrysler_longitudinal && (safety_setup.chrysler_platform == CHRYSLER_RAM_HD) &&
-                             ((msg->data[0] & CHRYSLER_BTN_ENABLE) == 0U);
+    const bool ram_long = chrysler_longitudinal &&
+                          ((safety_setup.chrysler_platform == CHRYSLER_RAM_HD) || (safety_setup.chrysler_platform == CHRYSLER_RAM_DT));
+    const bool set_cleared = ram_long && ((msg->data[0] & CHRYSLER_BTN_ENABLE) == 0U);
     const bool allowed = is_cancel || set_cleared || ((is_resume || is_accel || is_decel) && safety.controls_allowed);
     if (!allowed) {
       tx = false;
@@ -408,8 +546,31 @@ static bool chrysler_tx_hook(const CANPacket_t *msg) {
   return tx;
 }
 
+// Ram 1500 long: block the DASM's DAS_3 (ours replaces it) except while it carries an emergency request, or
+// while openpilot has sent no allowed DAS_3 for CHRYSLER_DAS3_SILENT DASM frames (openpilot stopped: hand back).
+// The decision uses the previous DAS_3 frame (forwarding runs before the rx hook), so the first emergency
+// frame is held back and the hand-over lags by one frame, 20 ms. Same scheme as Tesla's stock AEB pass-through.
+static bool chrysler_fwd_hook(int bus_num, int addr) {
+  bool block_msg = false;
+  if (chrysler_longitudinal && (safety_setup.chrysler_platform == CHRYSLER_RAM_DT) && (bus_num == 2) &&
+      (addr == (int)CHRYSLER_RAM_DT_DAS_3)) {
+    block_msg = !safety.chrysler_stock_aeb && (safety.chrysler_das3_missed < CHRYSLER_DAS3_SILENT);
+  }
+  // The DASM's DAS_4 is blocked while openpilot sends copies of it, and forwarded again when they stop.
+  if (chrysler_longitudinal && (safety_setup.chrysler_platform == CHRYSLER_RAM_DT) && (bus_num == 2) &&
+      (addr == (int)CHRYSLER_RAM_DT_DAS_4)) {
+    block_msg = safety.chrysler_das4_missed < CHRYSLER_DAS4_SILENT;
+  }
+  return block_msg;
+}
+
 static safety_config chrysler_init(uint16_t param) {
   const uint32_t CHRYSLER_PARAM_RAM_DT = 1U;  // set for Ram DT platform
+  safety.chrysler_stock_aeb = false;
+  safety.chrysler_stock_brk_prep_frames = 0U;
+  safety.chrysler_das3_missed = 0U;
+  safety.chrysler_stock_das4_count = 0U;
+  safety.chrysler_das4_missed = 0U;
 
   // Longitudinal is unvalidated. Same gate as other experimental long modes:
   // only a non-release panda (ALLOW_DEBUG) honors the flag. Stock behavior is unchanged.
@@ -472,6 +633,10 @@ static safety_config chrysler_init(uint16_t param) {
     {.msg = {{CHRYSLER_RAM_DT_DAS_3, 2, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{CHRYSLER_RAM_DT_CRUISE_BUTTONS, 0, 3, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{CHRYSLER_RAM_DT_Center_Stack_2, 0, 8, 1U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .ignore_frequency_check = true}, { 0 }, { 0 }}},
+    // The DASM's DAS_4 (~17 Hz, no counter or checksum), read so openpilot's copies can be checked against it.
+    // Frequency checked like any safety signal: if the DASM stops sending it, the rx checks fail and openpilot's
+    // controls end; no copy can pass without a recent DASM frame either.
+    {.msg = {{CHRYSLER_RAM_DT_DAS_4, 2, 8, 17U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
   static const RxCheck chrysler_ram_hd_rx_checks[] = {
@@ -513,13 +678,20 @@ static safety_config chrysler_init(uint16_t param) {
     {CHRYSLER_DAS_5, 0, 8, .check_relay = true},
   };
 
+  // Ram 1500 (DT): only DAS_3 is replaced. DAS_4 and DAS_5 are not transmitted and stay forwarded from the
+  // DASM unchanged: on the 1500 they carry FCW_BRAKE_ENABLED=1, FCW distance and bits the DBC does not name,
+  // and the HD rules below (FCW brake disabled, fixed bytes) reject every stock 1500 frame. LOCAL PROTOTYPE.
+  // The wheel buttons (bus 0) are not forwarded to the DASM on bus 2, as on the HD: check_relay blocks the
+  // forward and flags a relay malfunction if the message ever shows up on bus 2. openpilot re-sends them
+  // with the SET bits cleared, so stock ACC cannot engage alongside openpilot.
   static const CanMsg CHRYSLER_RAM_DT_LONG_TX_MSGS[] = {
-    {CHRYSLER_RAM_DT_CRUISE_BUTTONS, 2, 3, .check_relay = false},
+    {CHRYSLER_RAM_DT_CRUISE_BUTTONS, 2, 3, .check_relay = true},
     {CHRYSLER_RAM_DT_LKAS_COMMAND, 0, 8, .check_relay = true},
     {CHRYSLER_RAM_DT_DAS_6, 0, 8, .check_relay = true},
-    {CHRYSLER_RAM_DT_DAS_3, 0, 8, .check_relay = true},
-    {CHRYSLER_RAM_DT_DAS_4, 0, 8, .check_relay = true},
-    {CHRYSLER_RAM_DT_DAS_5, 0, 8, .check_relay = true},
+    // Not statically blocked: chrysler_fwd_hook blocks the DASM's DAS_3 except during its emergency requests.
+    {CHRYSLER_RAM_DT_DAS_3, 0, 8, .check_relay = true, .disable_static_blocking = true},
+    // openpilot's copy of the DASM's DAS_4 (cluster ACC display). chrysler_fwd_hook blocks the DASM's while copies flow.
+    {CHRYSLER_RAM_DT_DAS_4, 0, 8, .check_relay = true, .disable_static_blocking = true},
   };
 
   const uint32_t CHRYSLER_PARAM_RAM_HD = 2U;  // set for Ram HD platform
@@ -614,6 +786,7 @@ static const safety_hooks chrysler_hooks = {
   .init = chrysler_init,
   .rx = chrysler_rx_hook,
   .tx = chrysler_tx_hook,
+  .fwd = chrysler_fwd_hook,
   .get_counter = chrysler_get_counter,
   .get_checksum = chrysler_get_checksum,
   .compute_checksum = chrysler_compute_checksum,

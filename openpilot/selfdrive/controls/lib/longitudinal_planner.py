@@ -2,6 +2,7 @@
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
+from opendbc.car.structs import car
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -19,6 +20,16 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 from openpilot.sunnypilot.selfdrive.controls.lib.no_lead_buffer import CRUISE_V_EGO_RC, is_ram_hd_long
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_change_accel import LaneChangeAccel
+from openpilot.sunnypilot.selfdrive.controls.lib.green_go import GoOnGreen
+from openpilot.sunnypilot.selfdrive.controls.lib.creep_follow import CreepFollow, is_camry_long
+from openpilot.sunnypilot.selfdrive.controls.lib.camry_accel import CamryAccel
+from openpilot.sunnypilot.selfdrive.controls.lib.camry_drive_mode import CamryDriveMode
+from openpilot.sunnypilot.selfdrive.controls.lib.camry_stop_brake import CamryStopBrake
+from openpilot.sunnypilot.selfdrive.controls.lib.camry_lead_brake import CamryLeadBrake
+from openpilot.sunnypilot.selfdrive.controls.lib.lead_go_hold import LeadGoHold
+from openpilot.sunnypilot.selfdrive.controls.lib.lead_follow_priority import LeadFollowPriority, is_ram_dt_long, lead_is_close, RELAXED_T_FOLLOW, ram_dt_t_follow
+
+ButtonType = car.CarState.ButtonEvent.Type
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -26,14 +37,15 @@ A_CRUISE_MIN = -0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
 
-def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, v_ego_error=None):
+def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, v_ego_error=None, j_up=None):
   # v_ego_error: speed used for the set-speed error only (Ram HD passes a smoothed vEgo); defaults to v_ego.
   # The error is then smoothed over ~1 s, which is upstream's cruise law.
+  # j_up: build-up rate for speeding up (Camry Sport mode); slowing keeps the stock rate.
   v_err = v_ego if v_ego_error is None else v_ego_error
   target_accel = smooth_value(v_cruise - v_err, a_cruise_prev, tau=1.0, dt=dt)
   target_accel = np.clip(target_accel, A_CRUISE_MIN, ACCEL_MAX)
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
-  target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
+  target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + (j_cruise if j_up is None else j_up) * dt))
 
   return target_accel
 
@@ -54,6 +66,24 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       lc_mpc = LongitudinalMpc(dt=dt)
       lc_mpc.fade_stop_distance = self.mpc.fade_stop_distance
       self.lane_change_accel = LaneChangeAccel(lc_mpc, dt)
+
+    # Ram 1500 long: a tracked lead is followed at the personality's distance (lead_follow_priority.py)
+    self.lead_follow_priority = LeadFollowPriority(dt) if is_ram_dt_long(self.CP) else None
+    if self.lead_follow_priority is not None:
+      self.mpc.relaxed_t_follow = RELAXED_T_FOLLOW
+    # Ram 1500 long: owner's stop behaviour (model decides / wait for driver / go when clear) and go-on-green (green_go.py)
+    self.go_on_green = GoOnGreen(dt) if self.lead_follow_priority is not None else None
+    # Ram 1500 long: stopped behind a car, stay stopped until that car moves (lead_go_hold.py)
+    self.lead_go_hold = LeadGoHold(dt) if self.lead_follow_priority is not None else None
+    # Camry long: move up with the queue behind a radar lead, keeping the gap we stopped at (creep_follow.py)
+    self.creep_follow = CreepFollow(dt) if is_camry_long(self.CP) else None
+    # Camry long: pick up speed on a clear road when the model's own accel is very gentle (camry_accel.py)
+    self.camry_accel = CamryAccel(dt) if is_camry_long(self.CP) else None
+    # Camry long: the drive mode button sets how firmly it speeds up (camry_drive_mode.py)
+    self.camry_drive_mode = CamryDriveMode(dt) if is_camry_long(self.CP) else None
+    # Camry long: brake earlier and steadier for a stop the model has planned (camry_stop_brake.py)
+    self.camry_stop_brake = CamryStopBrake(dt) if is_camry_long(self.CP) else None
+    self.camry_lead_brake = CamryLeadBrake(dt) if is_camry_long(self.CP) else None
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     # Ram HD: smoothed vEgo for the plain-cruise set-speed error only (see no_lead_buffer.CRUISE_V_EGO_RC)
@@ -103,6 +133,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
 
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
+    if self.lead_follow_priority is not None:
+      self.mpc.t_follow_override = ram_dt_t_follow(sm['carStateSP'].followDistanceSetting, v_ego)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
       self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality)
@@ -131,10 +163,60 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
     cruise_v_ego = self.cruise_v_ego_filter.update(v_ego) if self.no_lead_buffer else None
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt, cruise_v_ego)
+    drive_mode = sm['carStateSP'].driveMode if self.camry_drive_mode is not None else 0
+    j_up = CamryDriveMode.j_cruise_up(drive_mode, v_ego)
+    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt, cruise_v_ego, j_up)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+
+    if self.camry_accel is not None:
+      if reset_state:
+        self.camry_accel.reset()
+      model = sm['modelV2']
+      output_a_target_e2e = self.camry_accel.update(v_ego, output_a_target_e2e, output_should_stop_e2e, curve_offset,
+                                                    model.position.x, model.position.y, model.position.t,
+                                                    CamryDriveMode.lift_scale(drive_mode))
+
+    if self.camry_stop_brake is not None:
+      if reset_state:
+        self.camry_stop_brake.reset()
+      else:
+        model = sm['modelV2']
+        lead = sm['radarState'].leadOne
+        output_a_target_e2e, output_should_stop_e2e = self.camry_stop_brake.update(
+          v_ego, model.action.desiredAcceleration, output_a_target_e2e, output_should_stop_e2e,
+          model.position.x, model.velocity.x, lead.present, lead.dRel, sm['carState'].gasPressed, lead.vLead)
+
+    if self.lead_follow_priority is not None:
+      if reset_state:
+        self.lead_follow_priority.reset()
+      lead = sm['radarState'].leadOne
+      lead_limiting = lead_is_close(lead.present, lead.dRel, lead.vLead, v_ego)
+      output_a_target_e2e, output_should_stop_e2e = self.lead_follow_priority.update(
+        lead_limiting, output_a_target_mpc, output_a_target_e2e, output_should_stop_e2e)
+
+    if self.go_on_green is not None:
+      if reset_state:
+        self.go_on_green.reset()
+      model = sm['modelV2']
+      plan_dist = model.position.x[-1] if len(model.position.x) else 0.0
+      lead = sm['radarState'].leadOne
+      cs = sm['carState']
+      resume = any(be.pressed and be.type in (ButtonType.resumeCruise, ButtonType.accelCruise) for be in cs.buttonEvents)
+      output_a_target_e2e, output_should_stop_e2e = self.go_on_green.update(
+        v_ego, plan_dist, model.action.shouldStop, model.action.desiredAcceleration, lead.present, lead.dRel,
+        cs.brakePressed, output_a_target_e2e, output_should_stop_e2e, cs.gasPressed, resume)
+
+    if self.creep_follow is not None:
+      if reset_state:
+        self.creep_follow.reset()
+      lead = sm['radarState'].leadOne
+      creep = self.creep_follow.update(v_ego, lead.present, lead.radar, lead.dRel, lead.vLead, sm['carState'].brakePressed,
+                                       output_a_target_e2e, output_should_stop_e2e)
+      if creep is not None:  # moving up behind the car ahead at walking pace, to the gap we stopped at
+        output_a_target_mpc, output_should_stop_mpc = creep
+        output_a_target_e2e, output_should_stop_e2e = creep
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
@@ -142,6 +224,14 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+    if self.lead_go_hold is not None:
+      if reset_state:
+        self.lead_go_hold.reset()
+      lead = sm['radarState'].leadOne
+      cs = sm['carState']
+      resume = any(be.pressed and be.type in (ButtonType.resumeCruise, ButtonType.accelCruise) for be in cs.buttonEvents)
+      if self.lead_go_hold.update(v_ego, lead.present, lead.dRel, lead.vLead, cs.gasPressed or resume):
+        output_a_target, self.output_should_stop = min(output_a_target, 0.0), True
     if self.lane_change_accel is not None:
       output_a_target, self.mpc.source = self.lane_change_accel.update(
         sm, v_ego, reset_state, prev_accel_constraint, self.mpc, self.v_desired_filter.x, a_prev, output_a_target,
@@ -149,6 +239,17 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
         lambda mpc: get_accel_from_plan(np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, mpc.v_solution),
                                         np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, mpc.a_solution),
                                         CONTROL_N_T_IDX, action_t=action_t))
+    if self.camry_lead_brake is not None:
+      if reset_state:
+        self.camry_lead_brake.reset()
+      else:
+        lead = sm['radarState'].leadOne
+        output_a_target = self.camry_lead_brake.update(v_ego, output_a_target, lead.present, lead.radar, lead.dRel,
+                                                       lead.vLead, lead.aLeadK, sm['carState'].gasPressed)
+    if self.camry_drive_mode is not None:
+      if reset_state:
+        self.camry_drive_mode.reset()
+      output_a_target = self.camry_drive_mode.limit(drive_mode, v_ego, output_a_target, a_prev)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
     self.output_a_target = self.limit_no_lead_decel(sm, self.output_a_target, v_ego, v_cruise, self.output_should_stop, self.fcw)
 

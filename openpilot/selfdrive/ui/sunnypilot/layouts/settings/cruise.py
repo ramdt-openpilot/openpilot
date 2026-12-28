@@ -9,7 +9,10 @@ from enum import IntEnum
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.cruise_sub_layouts.speed_limit_settings import SpeedLimitSettingsLayout
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr, tr_noop
-from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, option_item_sp, simple_button_item_sp
+from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, option_item_sp, simple_button_item_sp, multiple_button_item_sp
+from openpilot.sunnypilot.selfdrive.controls.lib.green_go import StopBehavior, read_settings, write_settings
+from openpilot.sunnypilot.selfdrive.controls.lib.lead_follow_priority import is_ram_dt_long
+from openpilot.sunnypilot.selfdrive.car.toyota_low_speed import cap_available, read_enabled, write_enabled
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.scroller_tici import Scroller
 
@@ -29,6 +32,22 @@ ACC_ENABLED_DESCRIPTION = tr_noop("Enable custom Short & Long press increments f
 ACC_NOLONG_DESCRIPTION = tr_noop("This feature can only be used with sunnypilot longitudinal control enabled.")
 ACC_PCMCRUISE_DISABLED_DESCRIPTION = tr_noop("This feature is not supported on this platform due to vehicle limitations.")
 ONROAD_ONLY_DESCRIPTION = tr_noop("Start the vehicle to check vehicle compatibility.")
+
+# Ram 1500 long: what the truck does after a full stop with no car ahead (green_go.py). Changes apply at the next drive.
+# Go When Clear is on the roadmap, hidden until its red-light margin is shown (green_go.GO_WHEN_CLEAR_AVAILABLE).
+RAM_STOP_BUTTONS = [tr_noop("Model"), tr_noop("Wait for Me")]
+RAM_STOP_DESCRIPTIONS = {
+  StopBehavior.MODEL_DECIDES: tr_noop("Model: the driving model alone decides when to stop and go."),
+  StopBehavior.WAIT_FOR_DRIVER: tr_noop("Wait for Me: after every full stop with no car ahead (stop signs and red lights alike) " +
+                                        "the truck holds until you press the gas or Resume."),
+}
+RAM_STOP_NOTE = tr_noop("Behind a car, the car ahead decides. Change while parked; applies at the next drive.")
+
+# Toyota without full-speed cruise (owner's Camry): the car will not set below 28 mph (toyota_low_speed.py).
+TOYOTA_LOW_SPEED_DESCRIPTION = tr_noop("With the car's cruise at 28 mph, push the stalk down to go 1 mph lower per press, or hold it for 5 mph steps (down to 5); " +
+                                       "press SET while under 28 to hold your current speed. The comma shows the real target. " +
+                                       "Push up to go back to the car's set speed. A car ahead, curves and stops still slow the car. " +
+                                       "Change while parked; applies at the next drive.")
 
 
 class CruiseLayout(Widget):
@@ -76,6 +95,24 @@ class CruiseLayout(Widget):
       min_value=1, max_value=3, value_change_step=1,
       inline=True)
 
+    behavior, _ = read_settings()
+    self._ram_stop_initial = int(behavior) if behavior in RAM_STOP_DESCRIPTIONS else int(StopBehavior.MODEL_DECIDES)
+    self.ram_stop_behavior = multiple_button_item_sp(
+      title=lambda: tr("Stop With No Car Ahead"),
+      description=self._ram_stop_description,
+      buttons=[lambda b=b: tr(b) for b in RAM_STOP_BUTTONS],
+      selected_index=self._ram_stop_initial,
+      callback=lambda _: self._save_ram_stop(),
+      button_width=380)
+
+    self.toyota_low_speed = multiple_button_item_sp(
+      title=lambda: tr("Below 28 mph with the Stalk"),
+      description=lambda: tr(TOYOTA_LOW_SPEED_DESCRIPTION),
+      buttons=[lambda: tr("Off"), lambda: tr("On")],
+      selected_index=1 if read_enabled() else 0,
+      callback=lambda _: write_enabled(self.toyota_low_speed.action_item.selected_button == 1),
+      button_width=250)
+
     self.sla_settings_button = simple_button_item_sp(
       button_text=lambda: tr("Speed Limit"),
       button_width=800,
@@ -89,9 +126,28 @@ class CruiseLayout(Widget):
       self.custom_acc_toggle,
       self.custom_acc_short_increment,
       self.custom_acc_long_increment,
+      self.ram_stop_behavior,
+      self.toyota_low_speed,
       self.sla_settings_button,
     ]
     return items
+
+  def _ram_stop_description(self) -> str:
+    # runs while the item is still being built, so it must not need self.ram_stop_behavior
+    item = getattr(self, "ram_stop_behavior", None)
+    behavior = StopBehavior(item.action_item.selected_button if item is not None else self._ram_stop_initial)
+    return tr(RAM_STOP_DESCRIPTIONS.get(behavior, RAM_STOP_DESCRIPTIONS[StopBehavior.MODEL_DECIDES])) + " " + tr(RAM_STOP_NOTE)
+
+  def _save_ram_stop(self):
+    _, min_stop = read_settings()
+    write_settings(StopBehavior(self.ram_stop_behavior.action_item.selected_button), min_stop)
+
+  def _update_ram_stop_items(self):
+    show = ui_state.CP is None or is_ram_dt_long(ui_state.CP)
+    self.ram_stop_behavior.set_visible(show)
+    self.ram_stop_behavior.action_item.set_enabled(ui_state.is_offroad())
+    self.toyota_low_speed.set_visible(ui_state.CP is not None and cap_available(ui_state.CP))
+    self.toyota_low_speed.action_item.set_enabled(ui_state.is_offroad())
 
   def _render(self, rect):
     if self._current_panel == PanelType.SLA:
@@ -104,6 +160,8 @@ class CruiseLayout(Widget):
     self._scroller.show_event()
     self.icbm_toggle.show_description(True)
     self.custom_acc_toggle.show_description(True)
+    self.ram_stop_behavior.show_description(True)
+    self.toyota_low_speed.show_description(True)
 
   def _set_current_panel(self, panel: PanelType):
     self._current_panel = panel
@@ -112,6 +170,7 @@ class CruiseLayout(Widget):
 
   def _update_state(self):
     super()._update_state()
+    self._update_ram_stop_items()
 
     if ui_state.CP is not None and ui_state.CP_SP is not None:
       has_icbm = ui_state.has_icbm

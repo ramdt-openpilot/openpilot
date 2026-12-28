@@ -96,32 +96,8 @@ class TestChryslerSafety(common.CarSafetyTest, common.MotorTorqueSteeringSafetyT
     return [self._lkas_button_msg(False)]
 
 
-class TestChryslerRamDTSafety(TestChryslerSafety):
-  DBC = "chrysler_ram_dt_generated"
-
-  SAFETY_PARAM = ChryslerSafetyFlags.RAM_DT
-
-  TX_MSGS = [[0xB1, 2], [0xA6, 0], [0xFA, 0]]
-  RELAY_MALFUNCTION_ADDRS = {0: (0xA6, 0xFA)}
-  FWD_BLACKLISTED_ADDRS = {2: [0xA6, 0xFA]}
-
-  MAX_RATE_UP = 6
-  MAX_RATE_DOWN = 6
-  MAX_TORQUE_LOOKUP = [0], [350]
-
-  DAS_BUS = 2
-
-  LKAS_ACTIVE_VALUE = 2
-
-  def _speed_msg(self, speed):
-    values = {"Vehicle_Speed": speed}
-    return self.packer.make_can_msg_safety("ESP_8", 0, values)
-
-  def _lkas_button_msg(self, enabled):
-    values = {"LKAS_Button": enabled}
-    return self.packer.make_can_msg_safety("Center_Stack_2", 0, values)
-class ChryslerRamHDButtonFilterBase:
-  """Ram HD wheel buttons, as seen by the DASM on bus 2.
+class ChryslerRamButtonFilterBase:
+  """Ram HD and Ram 1500 wheel buttons, as seen by the DASM on bus 2.
 
   Long off: stock forwarding (bus 0 -> 2), and only a cancel (or a set button while controls are
   allowed) may be sent. Long on: the panda no longer forwards the buttons to the DASM, and
@@ -139,10 +115,11 @@ class ChryslerRamHDButtonFilterBase:
   def test_buttons_forwarded_to_dasm_unless_long(self):
     blocked = self.FILTER_ACTIVE
     self.assertEqual(-1 if blocked else 2, self.safety.safety_fwd_hook(self.BUTTON_BUS, self.BUTTON_ADDR))
-    # the DASM side is never blocked, and the other button address is always stock forwarded
+    # the DASM side is never blocked, and the other button address (HD only) is always stock forwarded
     self.assertEqual(0, self.safety.safety_fwd_hook(2, self.BUTTON_ADDR))
-    self.assertEqual(2, self.safety.safety_fwd_hook(0, self.OTHER_BUTTON_ADDR))
-    self.assertEqual(0, self.safety.safety_fwd_hook(2, self.OTHER_BUTTON_ADDR))
+    if self.OTHER_BUTTON_ADDR is not None:
+      self.assertEqual(2, self.safety.safety_fwd_hook(0, self.OTHER_BUTTON_ADDR))
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, self.OTHER_BUTTON_ADDR))
 
   def test_buttons_on_dasm_bus_flag_relay_malfunction_only_when_long(self):
     self._rx(common.make_msg(2, self.BUTTON_ADDR, 3))
@@ -167,7 +144,36 @@ class ChryslerRamHDButtonFilterBase:
     self.assertFalse(self._tx(common.make_msg(2, self.BUTTON_ADDR, 2, b"\x00\x00")))
 
 
-class TestChryslerRamHDSafety(ChryslerRamHDButtonFilterBase, TestChryslerSafety):
+class TestChryslerRamDTSafety(ChryslerRamButtonFilterBase, TestChryslerSafety):
+  DBC = "chrysler_ram_dt_generated"
+  FILTER_ACTIVE = False
+  BUTTON_ADDR = 0xB1
+  OTHER_BUTTON_ADDR = None
+
+  SAFETY_PARAM = ChryslerSafetyFlags.RAM_DT
+
+  TX_MSGS = [[0xB1, 2], [0xA6, 0], [0xFA, 0]]
+  RELAY_MALFUNCTION_ADDRS = {0: (0xA6, 0xFA)}
+  FWD_BLACKLISTED_ADDRS = {2: [0xA6, 0xFA]}
+
+  MAX_RATE_UP = 6
+  MAX_RATE_DOWN = 6
+  MAX_TORQUE_LOOKUP = [0], [350]
+
+  DAS_BUS = 2
+
+  LKAS_ACTIVE_VALUE = 2
+
+  def _speed_msg(self, speed):
+    values = {"Vehicle_Speed": speed}
+    return self.packer.make_can_msg_safety("ESP_8", 0, values)
+
+  def _lkas_button_msg(self, enabled):
+    values = {"LKAS_Button": enabled}
+    return self.packer.make_can_msg_safety("Center_Stack_2", 0, values)
+
+
+class TestChryslerRamHDSafety(ChryslerRamButtonFilterBase, TestChryslerSafety):
   DBC = "chrysler_ram_hd_generated"
   FILTER_ACTIVE = False
 
@@ -238,6 +244,10 @@ class ChryslerLongitudinalSafetyBase:
 
   BUTTON_MSG = "CRUISE_BUTTONS"
   LONG_BUS = 0
+  # Top of the gas-override coast band (Nm).
+  OVERRIDE_TORQUE_MAX = -50.0
+  # GR_MAX_REQ the stock HD module sends with a hard brake. The 1500 overrides it with 0.
+  HARD_BRAKE_GR = 4
 
   def test_disable_control_allowed_from_cruise(self):
     pass
@@ -337,7 +347,7 @@ class ChryslerLongitudinalSafetyBase:
     )))
     self.assertTrue(self._tx(self._das3(
       ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-80, ENGINE_TORQUE_REQUEST_MAX=1,
-      ACC_DECEL=-2.5, ACC_DECEL_REQ=1, DISABLE_FUEL_SHUTOFF=1, GR_MAX_REQ=4,
+      ACC_DECEL=-2.5, ACC_DECEL_REQ=1, DISABLE_FUEL_SHUTOFF=1, GR_MAX_REQ=self.HARD_BRAKE_GR,
     )))
     self.assertTrue(self._tx(self._das3(
       ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-80, ENGINE_TORQUE_REQUEST_MAX=1,
@@ -400,7 +410,7 @@ class ChryslerLongitudinalSafetyBase:
       DISABLE_FUEL_SHUTOFF=0,
     )))
     self.assertTrue(self._tx(self._das3(
-      ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-50, ENGINE_TORQUE_REQUEST_MAX=0,
+      ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=self.OVERRIDE_TORQUE_MAX, ENGINE_TORQUE_REQUEST_MAX=0,
     )))
     self.assertTrue(self._tx(self._das3(
       ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-120, ENGINE_TORQUE_REQUEST_MAX=0,
@@ -414,7 +424,7 @@ class ChryslerLongitudinalSafetyBase:
       ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-90, DISABLE_FUEL_SHUTOFF=1,
     )))
     self.assertFalse(self._tx(self._das3(
-      ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-49, ENGINE_TORQUE_REQUEST_MAX=0,
+      ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=self.OVERRIDE_TORQUE_MAX + 1, ENGINE_TORQUE_REQUEST_MAX=0,
     )))
     self.assertFalse(self._tx(self._das3(
       ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=200, ENGINE_TORQUE_REQUEST_MAX=0,
@@ -547,10 +557,369 @@ class TestChryslerLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestChrysle
 
 
 class TestChryslerRamDTLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestChryslerRamDTSafety):
-  TX_MSGS = [[0xB1, 2], [0xA6, 0], [0xFA, 0], [0x99, 0], [0xE8, 0], [0xA3, 0]]
-  RELAY_MALFUNCTION_ADDRS = {0: (0xA6, 0xFA, 0x99, 0xE8, 0xA3)}
-  FWD_BLACKLISTED_ADDRS = {2: [0xA6, 0xFA, 0x99, 0xE8, 0xA3]}
+  # Ram 1500 local prototype: DAS_3 (0x99) is replaced. DAS_4 (0xE8) is only ever a copy of the DASM's, changed in
+  # the engaged display alone, so its FCW fields reach the truck unchanged. DAS_5 (0xA3) is the DASM's, forwarded.
+  TX_MSGS = [[0xB1, 2], [0xA6, 0], [0xFA, 0], [0x99, 0], [0xE8, 0]]
+  # The wheel buttons (0xB1, bus 0) are not forwarded to the DASM on bus 2 in long: openpilot re-sends them.
+  # DAS_4 (0xE8): openpilot sends copies of the DASM's, which is blocked while they flow.
+  RELAY_MALFUNCTION_ADDRS = {0: (0xA6, 0xFA, 0x99, 0xE8), 2: (0xB1,)}
+  FWD_BLACKLISTED_ADDRS = {0: [0xB1], 2: [0xA6, 0xFA, 0x99, 0xE8]}
   SAFETY_PARAM = ChryslerSafetyFlags.RAM_DT | ChryslerSafetyFlags.LONG
+  FILTER_ACTIVE = True
+
+  # DAS_4 / DAS_5 frames built from the byte values the owner's 1500 DASM sends (route 00000d5f--7f80326e91, bus 2).
+  STOCK_DAS4 = (bytes.fromhex("063a2460400e00fe"), bytes.fromhex("0000002030040007"))
+  STOCK_DAS5 = (bytes.fromhex("14000000000008ff"), bytes.fromhex("14403a00000008ff"))
+
+  def test_wheel_torque_inactive_only(self):
+    # Replaced by test_das4_das5_never_sent: openpilot has no DAS_5 on the 1500.
+    pass
+
+  def test_fcw_brake_rejected(self):
+    pass
+
+  def test_das4_byte5_icon(self):
+    pass
+
+  HARD_BRAKE_GR = 0
+
+  def test_gear_limit_never_sent(self):
+    # The 1500's DASM never set GR_MAX_REQ (~20,000 braking frames, stops to -3.97 m/s^2 included).
+    self.safety.set_controls_allowed(True)
+    for decel in (-0.5, -2.0, -2.5, -3.5):
+      for gr in range(1, 16):
+        with self.subTest(decel=decel, gr=gr):
+          self.assertFalse(self._tx(self._das3(ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-45, ENGINE_TORQUE_REQUEST_MAX=1,
+                                               ACC_DECEL=decel, ACC_DECEL_REQ=1, DISABLE_FUEL_SHUTOFF=1, GR_MAX_REQ=gr)))
+      self.assertTrue(self._tx(self._das3(ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-45, ENGINE_TORQUE_REQUEST_MAX=1,
+                                          ACC_DECEL=decel, ACC_DECEL_REQ=1, DISABLE_FUEL_SHUTOFF=1, GR_MAX_REQ=0)))
+
+  def test_standstill_bits_as_the_dasm_sends_them(self):
+    # Ram 1500 (RAM_DT_STANDSTILL_BITS): ACC_STANDSTILL only with the friction brake requested, ACC_GO only with it
+    # released, never both, and only while openpilot may command. HD and Pacifica: never (test_unvalidated_das3_bits_rejected).
+    hold = dict(ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-45, ENGINE_TORQUE_REQUEST_MAX=1, ACC_DECEL=-2.0, ACC_DECEL_REQ=1,
+                DISABLE_FUEL_SHUTOFF=1)
+    drive = dict(ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=25, ENGINE_TORQUE_REQUEST_MAX=1, ACC_DECEL=self.INACTIVE_DECEL,
+                 ACC_DECEL_REQ=0, DISABLE_FUEL_SHUTOFF=1)
+    for allowed in (True, False):
+      self.safety.set_controls_allowed(allowed)
+      for base, name in ((hold, "hold"), (drive, "drive")):
+        for ss in (0, 1):
+          for go in (0, 1):
+            with self.subTest(allowed=allowed, base=name, standstill=ss, go=go):
+              want = allowed and ((ss, go) == (0, 0) or (name == "hold" and (ss, go) == (1, 0)) or
+                                  (name == "drive" and (ss, go) == (0, 1)))
+              self.assertEqual(want, self._tx(self._das3(**base, ACC_STANDSTILL=ss, ACC_GO=go)))
+    # not without ACC_ACTIVE
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(self._das3(ENGINE_TORQUE_REQUEST=0, ACC_DECEL=self.INACTIVE_DECEL, ACC_GO=1)))
+    # not while the gas pedal overrides (the stock override frame, otherwise allowed, is refused with either bit)
+    self.safety.set_controls_allowed(True)
+    self._rx(self._user_gas_msg(1))
+    override = dict(ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-90, ENGINE_TORQUE_REQUEST_MAX=0, DISABLE_FUEL_SHUTOFF=0)
+    self.assertTrue(self._tx(self._das3(**override)))
+    self.assertFalse(self._tx(self._das3(**override, ACC_GO=1)))
+    self.assertFalse(self._tx(self._das3(**override, ACC_STANDSTILL=1)))
+
+  def test_das5_never_sent_das4_only_as_copy(self):
+    # No DASM DAS_4 seen yet: nothing to copy, so every DAS_4 is refused. DAS_5 is never ours.
+    for allowed in (True, False):
+      self.safety.set_controls_allowed(allowed)
+      for addr, frames in ((0xE8, self.STOCK_DAS4), (0xA3, self.STOCK_DAS5)):
+        for dat in frames:
+          with self.subTest(allowed=allowed, addr=hex(addr), dat=dat.hex()):
+            self.assertFalse(self._tx(libsafety_py.make_CANPacket(addr, 0, dat)))
+      # The packer-built HD-style frames are rejected too.
+      self.assertFalse(self._tx(self._das4_msg(0, acc_state=4, set_speed_kph=89)))
+      self.assertFalse(self._tx(self._das5_msg(-7767, 0, set_speed=88)))
+
+  def test_stock_das5_forwarded(self):
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0xA3))
+
+  # DASM DAS_4 frames from the owner's drives (bus 2): state 3 ready with icon 2 + setting, state 4 engaged.
+  DAS4_READY = [bytes.fromhex(h) for h in ("003a2420300400fe", "00000020300200fe", "00271820300500fe", "00281920300300fe")]
+  DAS4_ENGAGED_LEAD = bytes.fromhex("00251760400c0005")
+  DAS4_OFF = bytes.fromhex("00000020000100fe")
+
+  def _rx_das4(self, dat):
+    self.assertTrue(self._rx(libsafety_py.make_CANPacket(0xE8, 2, dat)))
+
+  def _tx_das4(self, dat):
+    return self._tx(libsafety_py.make_CANPacket(0xE8, 0, bytes(dat)))
+
+  @staticmethod
+  def _engaged(dasm, lead_m=None, kph=0x40, mph=0x28):
+    setting = (dasm[5] & 0x0F) - 2
+    d = bytearray(dasm)
+    d[1], d[2] = kph, mph
+    d[4] = (d[4] & 0x8F) | 0x40
+    d[3] = (d[3] | 0x40) if lead_m is not None else (d[3] & 0xBF)
+    d[5] = (d[5] & 0xF0) | ((12 if lead_m is not None else 8) + setting)
+    d[7] = lead_m if lead_m is not None else 0xFE
+    return d
+
+  def test_das4_exact_copy_always_allowed(self):
+    for allowed in (True, False):
+      self.safety.set_controls_allowed(allowed)
+      for dat in (*self.DAS4_READY, self.DAS4_ENGAGED_LEAD, self.DAS4_OFF):
+        with self.subTest(allowed=allowed, dat=dat.hex()):
+          self._rx_das4(dat)
+          self.assertTrue(self._tx_das4(dat))
+
+  def test_das4_copy_of_last_two_frames_only(self):
+    a, b, c = self.DAS4_READY[:3]
+    for dat in (a, b, c):
+      self._rx_das4(dat)
+    self.assertTrue(self._tx_das4(c))
+    self.assertTrue(self._tx_das4(b))
+    self.assertFalse(self._tx_das4(a))
+
+  def test_das4_any_other_bit_refused(self):
+    # A copy that does not show "engaged" must be the DASM's frame bit for bit; an engaged copy may differ only in
+    # ACC_STATE, the set speeds, the lead flag, the icon nibble and byte 7. Every other single-bit change is refused.
+    free_engaged = {(1, b) for b in range(8)} | {(2, b) for b in range(8)} | {(7, b) for b in range(8)} | \
+                   {(3, 6), (4, 4), (4, 5), (4, 6)} | {(5, b) for b in range(4)}
+    for allowed in (True, False):
+      self.safety.set_controls_allowed(allowed)
+      for dasm in self.DAS4_READY:
+        self._rx_das4(dasm)
+        self._rx_das4(dasm)
+        for base, free in ((bytes(dasm), set()), (self._engaged(dasm, lead_m=25), free_engaged)):
+          for byte in range(8):
+            for bit in range(8):
+              if (byte, bit) in free:
+                continue
+              d = bytearray(base)
+              d[byte] ^= 1 << bit
+              with self.subTest(allowed=allowed, dasm=dasm.hex(), base=bytes(base).hex(), byte=byte, bit=bit):
+                self.assertFalse(self._tx_das4(d))
+
+  def test_das4_engaged_copy(self):
+    for dasm in self.DAS4_READY:
+      setting = (dasm[5] & 0x0F) - 2
+      self._rx_das4(dasm)
+      self._rx_das4(dasm)  # both remembered frames are this one
+      for lead_m in (None, 5, 25, 120):
+        with self.subTest(dasm=dasm.hex(), lead_m=lead_m):
+          ours = self._engaged(dasm, lead_m)
+          self.safety.set_controls_allowed(False)
+          self.assertFalse(self._tx_das4(ours))  # only while openpilot is engaged
+          self.safety.set_controls_allowed(True)
+          self.assertTrue(self._tx_das4(ours))
+          # the icon must be 12 + the DASM's setting with a lead, 8 + setting without
+          for icon in range(16):
+            d = bytearray(ours)
+            d[5] = (d[5] & 0xF0) | icon
+            want = icon == ((12 if lead_m is not None else 8) + setting)
+            self.assertEqual(want, self._tx_das4(d), icon)
+          if lead_m is None:
+            d = bytearray(ours)
+            d[7] = 30
+            self.assertFalse(self._tx_das4(d))  # no lead shown: no distance either
+    # ACC off at the DASM (icon 1): nothing may be shown engaged
+    self.safety.set_controls_allowed(True)
+    self._rx_das4(self.DAS4_OFF)
+    self._rx_das4(self.DAS4_OFF)
+    d = bytearray(self.DAS4_OFF)
+    d[4] = 0x40
+    for icon in range(16):
+      d[5] = (d[5] & 0xF0) | icon
+      self.assertFalse(self._tx_das4(d))
+
+  def test_das4_handed_back_when_copies_stop(self):
+    dasm = self.DAS4_READY[0]
+    for _ in range(5):  # copies flowing: the DASM's DAS_4 is blocked
+      self._rx_das4(dasm)
+      self.assertTrue(self._tx_das4(dasm))
+      self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0xE8))
+    for i in range(1, 6):  # copies stop: forwarded again from the third DASM frame
+      self.assertEqual(-1 if i <= 3 else 0, self.safety.safety_fwd_hook(2, 0xE8), i)
+      self._rx_das4(dasm)
+    self.assertTrue(self._tx_das4(dasm))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0xE8))
+
+  # The DASM's emergency brake request (route 00000d62, 2026-12-09) rides in its own DAS_3: ACC_ACTIVE 0,
+  # ACC_DECEL_REQ 4 at -12.0 m/s^2, then REQ 3 at -9.0 m/s^2. Stock ACC only uses REQ 0/1 and never went below -3.98.
+  def _stock_das3(self, **kwargs):
+    # The DASM keeps its own counter sequence, apart from the DAS_3 frames openpilot sends on bus 0.
+    self._stock_das3_counter = (getattr(self, "_stock_das3_counter", -1) + 1) % 16
+    values = {"ACC_AVAILABLE": 1, "ACC_ACTIVE": 1, "ACC_DECEL": self.INACTIVE_DECEL, "ACC_DECEL_REQ": 0,
+              "COUNTER": self._stock_das3_counter}
+    values.update(kwargs)
+    return self.packer.make_can_msg_safety("DAS_3", 2, values)
+
+  def _our_braking_das3(self):
+    return self._das3(ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-45, ENGINE_TORQUE_REQUEST_MAX=1,
+                      ACC_DECEL=-2.0, ACC_DECEL_REQ=1, DISABLE_FUEL_SHUTOFF=1, GR_MAX_REQ=0)
+
+  def test_stock_aeb_passthrough(self):
+    aeb_frames = (
+      dict(ACC_ACTIVE=0, ACC_DECEL=-12.0, ACC_DECEL_REQ=4),   # recorded, first 0.36 s
+      dict(ACC_ACTIVE=0, ACC_DECEL=-9.0, ACC_DECEL_REQ=3),    # recorded, to the stop
+      dict(ACC_ACTIVE=1, ACC_DECEL=-2.0, ACC_DECEL_REQ=2),    # request level alone
+      dict(ACC_ACTIVE=0, ACC_DECEL=-6.0, ACC_DECEL_REQ=1),    # decel alone
+      dict(ACC_ACTIVE=1, ACC_DECEL=self.INACTIVE_DECEL, COLLISION_BRK_PREP=1),  # backstop bit alone
+    )
+    for allowed in (True, False):
+      for aeb in aeb_frames:
+        with self.subTest(allowed=allowed, aeb=aeb):
+          self.safety.set_controls_allowed(allowed)
+          self.assertTrue(self._tx(self._das3()))  # openpilot is running (it sends a DAS_3 every 20 ms)
+          # Normal stock frame: ours replaces it.
+          self.assertTrue(self._rx(self._stock_das3()))
+          self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x99))
+          self.assertEqual(allowed, self._tx(self._our_braking_das3()))
+          # Emergency frame: the DASM's is forwarded, ours is refused, whatever controls_allowed says.
+          self.assertTrue(self._rx(self._stock_das3(**aeb)))
+          self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x99))
+          self.assertFalse(self._tx(self._our_braking_das3()))
+          self.assertFalse(self._tx(self._das3()))
+          # Back to normal: blocked again. openpilot gas/brake stays off until the driver re-engages.
+          self.assertTrue(self._rx(self._stock_das3()))
+          self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x99))
+          self.assertFalse(self.safety.get_controls_allowed())
+          self.assertFalse(self._tx(self._our_braking_das3()))
+
+  def test_stock_aeb_ends_long_keeps_mads_lateral(self):
+    # Like stock ACC after its emergency brake: gas/brake ends and waits for Resume; MADS steering stays.
+    for mads in (True, False):
+      with self.subTest(mads=mads):
+        self._reset_safety_hooks()
+        self.safety.set_mads_params(mads, False, False)
+        self.assertTrue(self._rx(self._stock_das3(ACC_AVAILABLE=0, ACC_ACTIVE=0)))
+        self.assertTrue(self._rx(self._stock_das3()))
+        self.safety.set_controls_allowed(True)
+        self.assertEqual(mads, self.safety.get_controls_allowed_lateral())
+
+        self.assertTrue(self._rx(self._stock_das3(ACC_ACTIVE=0, ACC_DECEL=-12.0, ACC_DECEL_REQ=4)))
+        self.assertFalse(self.safety.get_controls_allowed())
+        self.assertEqual(mads, self.safety.get_controls_allowed_lateral())
+        # Resume pressed while the emergency request is still on: the next emergency frame takes it back.
+        self._rx(self._rx_button_msg(resume=True))
+        self._rx(self._rx_button_msg())
+        self.assertTrue(self._rx(self._stock_das3(ACC_ACTIVE=0, ACC_DECEL=-9.0, ACC_DECEL_REQ=3)))
+        self.assertFalse(self.safety.get_controls_allowed())
+
+        # Event over: nothing re-engages by itself.
+        for _ in range(10):
+          self.assertTrue(self._rx(self._stock_das3()))
+        self.assertFalse(self.safety.get_controls_allowed())
+        self.assertFalse(self._tx(self._our_braking_das3()))
+        self.assertEqual(mads, self.safety.get_controls_allowed_lateral())
+        # One Resume press (falling edge) brings openpilot gas/brake back.
+        self._rx(self._rx_button_msg(resume=True))
+        self._rx(self._rx_button_msg())
+        self.assertTrue(self.safety.get_controls_allowed())
+        self.assertTrue(self._tx(self._our_braking_das3()))
+
+  def test_stock_acc_braking_is_not_aeb(self):
+    # Hardest stock ACC braking in the fleet and both owner drives: about -4.0 m/s^2 with REQ 1.
+    self.safety.set_controls_allowed(True)
+    for decel in (-0.5, -2.75, -3.98, -4.5, -4.99):
+      with self.subTest(decel=decel):
+        self.assertTrue(self._rx(self._stock_das3(ACC_DECEL=decel, ACC_DECEL_REQ=1)))
+        self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x99))
+        self.assertTrue(self._tx(self._our_braking_das3()))
+
+  def test_stock_aeb_cleared_on_init(self):
+    self.assertTrue(self._rx(self._stock_das3(ACC_ACTIVE=0, ACC_DECEL=-12.0, ACC_DECEL_REQ=4)))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x99))
+    self._reset_safety_hooks()
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x99))
+
+  def test_stock_aeb_latched_until_request_off(self):
+    # After the emergency frames the DASM may hold or taper with milder requests (a -2.0 m/s^2 standstill hold,
+    # or a decel above -5). Those must keep reaching the truck: the pass-through ends only when the request is off.
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._rx(self._stock_das3(ACC_ACTIVE=0, ACC_DECEL=-9.0, ACC_DECEL_REQ=3)))
+    for hold in (dict(ACC_DECEL=-2.0, ACC_DECEL_REQ=1), dict(ACC_DECEL=-4.5, ACC_DECEL_REQ=1),
+                 dict(ACC_DECEL=-1.0, ACC_DECEL_REQ=0), dict(ACC_DECEL=self.INACTIVE_DECEL, ACC_DECEL_REQ=1)):
+      with self.subTest(hold=hold):
+        self.assertTrue(self._rx(self._stock_das3(ACC_ACTIVE=0, **hold)))
+        self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x99))
+        self.assertFalse(self._tx(self._das3()))
+        self.assertFalse(self.safety.get_controls_allowed())
+    # Request fully off (REQ 0 and the no-brake value). openpilot sent nothing during the event, so the DASM's
+    # frames keep reaching the truck until openpilot's next frame takes DAS_3 back: no gap after the event.
+    self.assertTrue(self._rx(self._stock_das3(ACC_ACTIVE=0)))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x99))
+    self.assertTrue(self._tx(self._das3()))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x99))
+
+  def test_das3_handed_back_when_openpilot_goes_quiet(self):
+    # openpilot sends a DAS_3 every 20 ms while it runs. If 5 DASM frames (100 ms) pass without an allowed one
+    # (openpilot stalled, or its frames refused), the DASM's DAS_3 reaches the truck again and gas/brake ends.
+    ours = dict(ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=60, ENGINE_TORQUE_REQUEST_MAX=1, DISABLE_FUEL_SHUTOFF=1)
+    self.safety.set_controls_allowed(True)
+    for _ in range(20):  # normal running: one of ours per DASM frame
+      self.assertTrue(self._rx(self._stock_das3()))
+      self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x99))
+      self.assertTrue(self._tx(self._das3(**ours)))
+    for i in range(1, 8):  # openpilot goes quiet
+      self.assertEqual(-1 if i <= 5 else 0, self.safety.safety_fwd_hook(2, 0x99), i)
+      self.assertTrue(self._rx(self._stock_das3()))
+      self.assertEqual(i < 5, self.safety.get_controls_allowed(), i)
+    # openpilot is back: its next frame takes DAS_3 back, but gas/brake waits for the driver to re-engage
+    self.assertFalse(self._tx(self._das3(**ours)))
+    self.assertTrue(self._tx(self._das3()))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x99))
+    self.assertTrue(self._rx(self._stock_das3()))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x99))
+
+  def test_refused_das3_counts_as_quiet(self):
+    # Frames the panda refuses never reach the truck, so they do not keep the DASM's DAS_3 blocked.
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._das3()))
+    for i in range(1, 8):
+      self.assertEqual(-1 if i <= 5 else 0, self.safety.safety_fwd_hook(2, 0x99), i)
+      self.assertTrue(self._rx(self._stock_das3()))
+      self.assertFalse(self._tx(self._das3(ACC_FAULTED=1)))
+
+  def test_quiet_from_start_forwards_dasm(self):
+    # Before openpilot's first DAS_3 (startup), the DASM's frames reach the truck after 5 frames, not never.
+    for i in range(1, 8):
+      self.assertEqual(-1 if i <= 5 else 0, self.safety.safety_fwd_hook(2, 0x99), i)
+      self.assertTrue(self._rx(self._stock_das3()))
+
+  def test_stock_aeb_firmware_order(self):
+    # The firmware decides forwarding before it runs rx on a frame. The first emergency frame is therefore still
+    # blocked (the one-frame, 20 ms lag in doc 07), and the first fully-off frame is still forwarded.
+    fwd = self.safety.safety_fwd_hook
+    self.assertTrue(self._rx(self._stock_das3()))
+    self.assertEqual(-1, fwd(2, 0x99))                                              # first emergency frame: blocked
+    self.assertTrue(self._rx(self._stock_das3(ACC_ACTIVE=0, ACC_DECEL=-12.0, ACC_DECEL_REQ=4)))
+    self.assertEqual(0, fwd(2, 0x99))                                               # second: forwarded
+    self.assertTrue(self._rx(self._stock_das3(ACC_ACTIVE=0, ACC_DECEL=-9.0, ACC_DECEL_REQ=3)))
+    self.assertEqual(0, fwd(2, 0x99))                                               # first off frame: forwarded
+    self.assertTrue(self._rx(self._stock_das3(ACC_ACTIVE=0)))
+    self.assertEqual(-1, fwd(2, 0x99))                                              # next: blocked, ours resumes
+
+  def test_brake_prefill_copied_only_from_dasm(self):
+    # ACC_BRK_PREP (bit 49) is the DASM's "ready the brakes" bit. It shows up ahead of ordinary firm ACC braking
+    # (owner drives) and 100 ms before the recorded emergency. openpilot may copy it, only while the DASM sets it.
+    self.safety.set_controls_allowed(True)
+    ours = dict(ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-45, ENGINE_TORQUE_REQUEST_MAX=1, ACC_DECEL=-2.0,
+                ACC_DECEL_REQ=1, DISABLE_FUEL_SHUTOFF=1, GR_MAX_REQ=0)
+    self.assertTrue(self._rx(self._stock_das3()))
+    self.assertFalse(self._tx(self._das3(ACC_BRK_PREP=1, **ours)))
+    # The DASM asks for prefill during normal braking: not an emergency, ours still replaces it, and may carry the bit.
+    self.assertTrue(self._rx(self._stock_das3(ACC_DECEL=-2.5, ACC_DECEL_REQ=1, ACC_BRK_PREP=1)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x99))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertTrue(self._tx(self._das3(ACC_BRK_PREP=1, **ours)))
+    # The collision prep bit is never ours, prefill or not.
+    self.assertFalse(self._tx(self._das3(COLLISION_BRK_PREP=1, **ours)))
+    self.assertFalse(self._tx(self._das3(ACC_BRK_PREP=1, COLLISION_BRK_PREP=1, **ours)))
+    # Still allowed for two more DASM frames without it (frames built just before it cleared), then refused.
+    for allowed in (True, True, False):
+      self.assertTrue(self._rx(self._stock_das3(ACC_DECEL=-2.5, ACC_DECEL_REQ=1)))
+      self.assertEqual(allowed, self._tx(self._das3(ACC_BRK_PREP=1, **ours)))
+    self.assertTrue(self._tx(self._das3(**ours)))
+    # Cleared on init.
+    self.assertTrue(self._rx(self._stock_das3(ACC_BRK_PREP=1)))
+    self._reset_safety_hooks()
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(self._das3(ACC_BRK_PREP=1, **ours)))
 
 
 class TestChryslerRamHDLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestChryslerRamHDSafety):
@@ -564,6 +933,28 @@ class TestChryslerRamHDLongitudinalSafety(ChryslerLongitudinalSafetyBase, TestCh
   # (740 + 500) / 0.25 = 4960. Pacifica and Ram 1500 stay at 500 Nm.
   MAX_ENGINE_TORQUE = 740.0
 
+  def test_quiet_openpilot_changes_nothing(self):
+    # The DAS_3 hand-back is 1500 only: on the HD, DASM frames without ours leave blocking and controls as they were.
+    self.safety.set_controls_allowed(True)
+    for _ in range(20):
+      self._rx(self.packer.make_can_msg_safety("DAS_3", 2, {"ACC_AVAILABLE": 1}))
+      self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x1F4))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_emergency_shaped_stock_das3_changes_nothing(self):
+    # The 1500 pass-through is gated to the 1500: on the HD, an emergency-shaped DASM DAS_3 leaves everything as is.
+    self.safety.set_controls_allowed(True)
+    ours = dict(ACC_ACTIVE=1, ENGINE_TORQUE_REQUEST=-45, ENGINE_TORQUE_REQUEST_MAX=1, ACC_DECEL=-2.0,
+                ACC_DECEL_REQ=1, DISABLE_FUEL_SHUTOFF=1, GR_MAX_REQ=0)
+    for aeb in (dict(ACC_DECEL=-12.0, ACC_DECEL_REQ=4), dict(ACC_DECEL=-9.0, ACC_DECEL_REQ=3), dict(COLLISION_BRK_PREP=1)):
+      with self.subTest(aeb=aeb):
+        self._rx(self.packer.make_can_msg_safety("DAS_3", 2, {"ACC_AVAILABLE": 1, "ACC_ACTIVE": 0, **aeb}))
+        self.assertTrue(self.safety.get_controls_allowed())
+        self.assertTrue(self._tx(self._das3(**ours)))
+        self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x1F4))  # HD DAS_3 stays blocked (ours replaces it)
+    # Prefill is never ours on the HD, even when its DASM sets it.
+    self._rx(self.packer.make_can_msg_safety("DAS_3", 2, {"ACC_AVAILABLE": 1, "ACC_BRK_PREP": 1}))
+    self.assertFalse(self._tx(self._das3(ACC_BRK_PREP=1, **ours)))
 
 class TestChryslerRamHDAltButtonLongitudinalSafety(TestChryslerRamHDLongitudinalSafety):
   TX_MSGS = [[0x275, 0], [0x276, 0], [0x23B, 2], [0x1F4, 0], [0x1F5, 0], [0x271, 0]]

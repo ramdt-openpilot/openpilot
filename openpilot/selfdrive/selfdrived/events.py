@@ -4,12 +4,14 @@ import os
 
 from openpilot.cereal import log
 from opendbc.car.structs import car
+from opendbc.sunnypilot.car.chrysler.values_ext import RAM_DT_LKAS_ARM_SPEED
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.git import get_short_branch
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.locationd.calibrationd import MIN_SPEED_FILTER
 from openpilot.common.hardware import HARDWARE
+from openpilot.sunnypilot.selfdrive.controls.lib.lead_follow_priority import ram_dt_follow_name
 
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EventsBase, Priority, ET, Alert, \
   NoEntryAlert, SoftDisableAlert, UserSoftDisableAlert, ImmediateDisableAlert, EngagementAlert, NormalPermanentAlert, \
@@ -78,6 +80,14 @@ def below_engage_speed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.
 
 
 def below_steer_speed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  if CP.brand == "chrysler" and CS.lowSpeedAlert:  # Ram 1500 U-turn fix: the EPS takes steering back only above this speed
+    speed = math.ceil(RAM_DT_LKAS_ARM_SPEED * (CV.MS_TO_KPH if metric else CV.MS_TO_MPH))  # 32.4 mph: say 33
+    return Alert(
+      f"Steering Off: Reach {speed} {'km/h' if metric else 'mph'} to Enable",
+      "",
+      AlertStatus.userPrompt, AlertSize.small,
+      Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 0.4)
+
   return Alert(
     f"Steer Assist Unavailable Below {get_display_speed(CP.minSteerSpeed, metric)}",
     "",
@@ -192,6 +202,11 @@ def longitudinal_maneuver_alert(CP: car.CarParams, CS: car.CarState, sm: messagi
 
 
 def personality_changed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  # Ram 1500 long: name the truck's 4-step follow setting instead of the 3 personalities (lead_follow_priority.py)
+  if CP.openpilotLongitudinalControl and CP.carFingerprint == "RAM_1500_5TH_GEN" and 'carStateSP' in sm.data:
+    name = ram_dt_follow_name(sm['carStateSP'].followDistanceSetting)
+    if name is not None:
+      return NormalPermanentAlert(f"Follow Distance: {name}", duration=1.5)
   personality = str(personality).title()
   return NormalPermanentAlert(f"Driving Personality: {personality}", duration=1.5)
 

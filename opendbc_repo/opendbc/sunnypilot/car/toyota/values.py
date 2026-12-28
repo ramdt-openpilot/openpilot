@@ -15,6 +15,8 @@ class ToyotaFlagsSP(IntFlag):
   STOCK_LONGITUDINAL = 8
   STOP_AND_GO_HACK = 16
   TSS2_SMOOTH = 32
+  INPATH_RADAR_TARGET = 64  # set by openpilot (owner opt-in): read the TSS-P radar's single in-path target, 0x680
+  ENHANCED_BSM = 128  # sunnypilot/opendbc#502 uses 64; moved here because 64 is the in-path radar flag in this fork
 
 
 # kiBP, kiV for the PCM accel PID with TSS2_SMOOTH
@@ -25,3 +27,4 @@ class ToyotaSafetyFlagsSP:
   DEFAULT = 0
   UNSUPPORTED_DSU = 1
   GAS_INTERCEPTOR = 2
+  ENHANCED_BSM = 4

@@ -12,6 +12,7 @@ from opendbc.car.toyota.values import CAR, NO_STOP_TIMER_CAR, TSS2_CAR, \
                                         CarControllerParams, ToyotaFlags
 from opendbc.can import CANPacker
 
+from opendbc.sunnypilot.car.toyota.enhanced_bsm import EnhancedBsmCarController
 from opendbc.sunnypilot.car.toyota.gas_interceptor import GasInterceptorCarController
 from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP, TSS2_SMOOTH_KI
 
@@ -28,6 +29,17 @@ ACCEL_PID_UNWIND = 0.03 * DT_CTRL * 3  # m/s^2 / frame
 
 MAX_PITCH_COMPENSATION = 1.5  # m/s^2
 
+# TSS-P cars with a SmartDSU (openpilot long through the radar's ACC_CONTROL slot): the PCM is slow and soft on braking.
+# Owner's 2018 Camry logs: first-order lag ~0.8 s, steady braking reaches only ~0.7-0.8x the request (less at speed), and
+# the stock radar also gets less than it asks for. Such cars use the closed-loop path like TSS2, with a braking feedforward boost.
+SDSU_TSSP_BRAKE_FF_GAIN = 1.25
+# ...but only for real braking. Near zero and on the gas side the feedback made the request hunt across zero and the
+# car's ACC brakes switch on and off ~18/min at low speed (8/min before, owner's drive d72: an audible click).
+# At or above LOOP_START the request is sent unchanged (as before); blended in fully by LOOP_FULL; never positive
+# while braking is requested.
+SDSU_TSSP_LOOP_START = -0.2  # m/s^2
+SDSU_TSSP_LOOP_FULL = -0.6  # m/s^2
+
 # LKA limits
 # EPS faults if you apply torque while the steering rate is above 100 deg/s for too long
 MAX_STEER_RATE = 100  # deg/s
@@ -35,6 +47,26 @@ MAX_STEER_RATE_FRAMES = 17  # tx control frames needed before torque can be cut
 
 # EPS allows user torque above threshold for 50 frames before permanently faulting
 MAX_USER_TORQUE = 500
+RESUME_HOLD_S = 0.5  # s the planner must keep asking to resume, car stopped, before the held PCM standstill is released
+
+
+def is_sdsu_tssp(CP, CP_SP) -> bool:
+  return bool(CP_SP.flags & ToyotaFlagsSP.SMART_DSU) and CP.carFingerprint not in TSS2_CAR
+
+
+# After openpilot long re-engages (e.g. the driver lets off the gas while the car is still accelerating), the loop's
+# predicted error is large for a moment and it braked well past the plan (route 00000d76: -2.77 for a -0.79 plan at
+# 5 mph; 9 of 148 re-engagements on d74-d76): the integrator wound up while the car was still accelerating. For this
+# time the integrator is frozen and the correction eased in; the boosted feedforward is kept.
+SDSU_TSSP_LOOP_RAMP_S = 1.0
+
+
+def sdsu_tssp_loop_weight(request: float) -> float:
+  return float(np.clip((SDSU_TSSP_LOOP_START - request) / (SDSU_TSSP_LOOP_START - SDSU_TSSP_LOOP_FULL), 0.0, 1.0))
+
+
+def uses_closed_loop_accel(CP, CP_SP) -> bool:
+  return CP.carFingerprint in TSS2_CAR or is_sdsu_tssp(CP, CP_SP)
 
 
 def get_long_tune(CP, params, CP_SP):
@@ -63,12 +95,17 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     self.alert_active = False
     self.last_standstill = False
     self.standstill_req = False
+    self.resume_frames = 0
     self.permit_braking = True
     self.steer_rate_counter = 0
     self.distance_button = 0
 
     # *** start long control state ***
     self.long_pid = get_long_tune(self.CP, self.params, self.CP_SP)
+    self.closed_loop_accel = uses_closed_loop_accel(self.CP, self.CP_SP)
+    self.sdsu_tssp = is_sdsu_tssp(self.CP, self.CP_SP)
+    self.brake_ff_gain = SDSU_TSSP_BRAKE_FF_GAIN if self.sdsu_tssp else 1.0
+    self.loop_ramp = 0.0
     self.aego = FirstOrderFilter(0.0, 0.25, DT_CTRL * 3)
     self.pitch = FirstOrderFilter(0, 0.5, DT_CTRL)
     self.pitch_hp = HighPassFilter(0.0, 0.25, 1.5, DT_CTRL)
@@ -83,6 +120,8 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     self.secoc_lta_message_counter = 0
     self.secoc_acc_message_counter = 0
     self.secoc_prev_reset_counter = 0
+
+    self.enhanced_bsm = EnhancedBsmCarController()
 
   def update(self, CC, CC_SP, CS, now_nanos):
     actuators = CC.actuators
@@ -184,6 +223,20 @@ class CarController(CarControllerBase, GasInterceptorCarController):
         # pcm entered standstill or it's disabled
         self.standstill_req = False
 
+      # Camry SmartDSU + stop-and-go hack: engaged at a stop with the brake held, the PCM starts in cruise standstill.
+      # With RELEASE_STANDSTILL always set it let go of the brakes about 3 s later and the car rolled 5.3 m -> 2.9 m
+      # toward a stopped car while -2.5 was requested (route 00000d81). Hold the PCM's standstill until the planner
+      # asks to move. longcontrol never asks for accel > 0 while cruise standstill is set, so "asks to move" is
+      # cruiseControl.resume (planner no longer stopping), held RESUME_HOLD_S at a standstill: route 00000d82 had a
+      # 0.95 s resume blip while the car was still settling, and the real go at the light.
+      if self.sdsu_tssp and self.CP_SP.flags & ToyotaFlagsSP.STOP_AND_GO_HACK and not self.CP_SP.enableGasInterceptor:
+        self.resume_frames = self.resume_frames + 1 if (CC.cruiseControl.resume and CS.out.standstill) else 0
+        wants_to_move = actuators.accel > 0.0 or self.resume_frames >= RESUME_HOLD_S / DT_CTRL
+        if CS.out.cruiseState.standstill and not wants_to_move:
+          self.standstill_req = True
+        elif wants_to_move:
+          self.standstill_req = False
+
     else:
       # if user engages at a stop with foot on brake, PCM starts in a special cruise standstill mode. on resume press,
       # brakes can take a while to ramp up causing a lurch forward. prevent resume press until planner wants to move.
@@ -246,6 +299,10 @@ class CarController(CarControllerBase, GasInterceptorCarController):
 
           error_future = pcm_accel_cmd - a_ego_future
 
+          # feedforward boost for PCMs that under-deliver braking (1.0, no change, on TSS2)
+          if pcm_accel_cmd < 0:
+            pcm_accel_cmd *= self.brake_ff_gain
+
           if not stopping:
             # Toyota's PCM slowly responds to changes in pitch. On change, we amplify our
             # acceleration request to compensate for the undershoot and following overshoot
@@ -253,12 +310,23 @@ class CarController(CarControllerBase, GasInterceptorCarController):
                                                -MAX_PITCH_COMPENSATION, MAX_PITCH_COMPENSATION))
             pcm_accel_cmd += pitch_compensation
 
+          loop_w = sdsu_tssp_loop_weight(actuators.accel) if self.sdsu_tssp else 1.0
+          if loop_w == 0.0:
+            self.long_pid.i *= 0.9  # not braking: let the integrator go instead of carrying it into the next stop
+          ff = pcm_accel_cmd
+          if self.sdsu_tssp:
+            self.loop_ramp = min(1.0, self.loop_ramp + DT_CTRL * 3 / SDSU_TSSP_LOOP_RAMP_S)
+          ramping = self.sdsu_tssp and self.loop_ramp < 1.0
           pcm_accel_cmd = self.long_pid.update(error_future,
                                                speed=CS.out.vEgo,
-                                               feedforward=pcm_accel_cmd,
-                                               freeze_integrator=actuators.longControlState != LongCtrlState.pid)
+                                               feedforward=ff,
+                                               freeze_integrator=actuators.longControlState != LongCtrlState.pid or loop_w == 0.0 or ramping)
+          if self.sdsu_tssp:
+            pcm_accel_cmd = ff + self.loop_ramp * (pcm_accel_cmd - ff)
+            pcm_accel_cmd = min(actuators.accel + loop_w * (pcm_accel_cmd - actuators.accel), 0.0) if loop_w > 0.0 else actuators.accel
         else:
           self.long_pid.reset()
+          self.loop_ramp = 0.0
 
         # Along with rate limiting positive jerk above, this greatly improves gas response time
         # Consider the net acceleration request that the PCM should be applying (pitch included)
@@ -268,7 +336,7 @@ class CarController(CarControllerBase, GasInterceptorCarController):
         elif net_acceleration_request_min > 0.3:
           self.permit_braking = False
 
-        pcm_accel_cmd = pcm_accel_cmd if self.CP.carFingerprint in TSS2_CAR else actuators.accel
+        pcm_accel_cmd = pcm_accel_cmd if self.closed_loop_accel else actuators.accel
         pcm_accel_cmd = float(np.clip(pcm_accel_cmd, self.params.ACCEL_MIN, self.params.ACCEL_MAX))
 
         main_accel_cmd = 0. if self.CP.flags & ToyotaFlags.SECOC.value else pcm_accel_cmd
@@ -321,6 +389,9 @@ class CarController(CarControllerBase, GasInterceptorCarController):
     # keep radar disabled
     if self.frame % 20 == 0 and self.CP.flags & ToyotaFlags.DISABLE_RADAR.value:
       can_sends.append(make_tester_present_msg(0x750, 0, 0xF))
+
+    if self.CP_SP.flags & ToyotaFlagsSP.ENHANCED_BSM:
+      can_sends.extend(self.enhanced_bsm.update(CS, self.frame))
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = apply_torque / self.params.STEER_MAX

@@ -178,6 +178,14 @@ class CarControllerParams:
   # beat idle creep. LongControl's own stopping ramp would go on to
   # CarParams.stopAccel (-2.0), which only adds pressure at 0 km/h, so the hold is pinned here.
   STOP_HOLD_DECEL = -1.2  # m/s^2
+  # Ram 1500: the DASM holds a stop at exactly -2.0 m/s^2 (ACC_DECEL_REQ 1, GR_MAX_REQ 0), 4,810 standstill frames
+  # in route 00000d5f. Same ramp-in (STOP_HOLD_JERK), inside the panda's -3.5..0 range.
+  STOP_HOLD_DECEL_RAM_DT = -2.0  # m/s^2
+  # Ram 1500 standstill bits (RAM_DT_STANDSTILL_BITS). The DASM sets ACC_STANDSTILL while braking to a stop from
+  # about 1.4 km/h (0.38 m/s) and holds it with the -2.0 hold; driving off it clears it and sets ACC_GO for about
+  # 0.4 s (20 DAS_3 frames) with the brake released; the truck moves 0.5-0.9 s after GO (route 00000d5f).
+  STANDSTILL_SPEED_RAM_DT = 0.38  # m/s
+  GO_FRAMES_RAM_DT = 20  # DAS_3 frames
   # Enter the hold (while LongControl is stopping or the friction brake is on) once the truck is
   # actually stopped. ESP wheel speed reads exactly 0 at standstill, so 0.12 m/s is the last roll.
   STOP_HOLD_ENTER_SPEED = 0.12  # m/s
@@ -274,6 +282,28 @@ class CarControllerParams:
   # this truck never sends. -7767 Nm is raw 0, bytes 4-5 = 00 00.
   WHEEL_TORQUE_INACTIVE = -7767.0
 
+  # ---- Ram 1500 (DT) values. LOCAL PROTOTYPE, not validated on a vehicle. ----
+  # Fit from the owner's own factory-ACC drives (5.7 Hemi / eTorque): route 00000d5f--7f80326e91
+  # segments 7-27 (467 one-second windows, current truck) plus an earlier 2024-04-02 drive
+  # (444 windows, same engine and drivetrain). Same method as the HD map: stock DAS_3 torque request
+  # against measured accel, ACC active, no brake request, no gas. Bin fits (base Nm, gain Nm per m/s^2):
+  # 0-2.5 m/s 28/77, 2.5-5 40/86, 5-7.5 24/119, 7.5-10 35/187, 10-15 33/212, 15-20 43/260, 20-25 121/335.
+  # Above 25 m/s there is no 1500 data: the 25 m/s values are held flat, so the request is low rather
+  # than high there (sluggish, not surging). Needs highway data before use above about 55 mph.
+  TORQUE_BASE_RAM_DT = [28., 32., 34., 40., 80., 121., 121., 121.]           # Nm at 0 m/s^2
+  TORQUE_GAIN_RAM_DT = [77., 100., 195., 236., 298., 335., 335., 335.]       # Nm / (m/s^2)
+  # The DT panda cap is 500 Nm (raw 4000). The HD 720 Nm command cap would be rejected by the panda on a 1500.
+  MAX_TORQUE_CMD_RAM_DT = 480.0
+  # Planner accel cap. (480 - 121) / 335 ~= 1.07 m/s^2 at 25 m/s, the tightest point of the map.
+  ACCEL_MAX_RAM_DT = 1.0
+  # Gas override keeps the HD GAS_OVERRIDE_TORQUE (-90 Nm, max bit off). OPEN on the 1500: with the pedal down
+  # the stock 1500 DASM keeps ENGINE_TORQUE_REQUEST_MAX=1 and requests -88 to +377 Nm (median +32), so the
+  # max-bit-off override frame has never been seen by a 1500 ECM. To be checked in shadow / facility testing.
+  # Engine request sent with ACC_DECEL. Stock 1500 spans -79 to +31 Nm while braking (2026-12-09 route;
+  # about -43 to -50 Nm in the moving brake events inspected). Positive torque with the brake stays banned
+  # by the panda, so a value from the negative part of the stock range is used. HD value was -80.
+  BRAKE_TORQUE_RAM_DT = -45.0
+
   def __init__(self, CP):
     self.STEER_STEP = 2  # 50 Hz
     self.STEER_ERROR_MAX = 80
@@ -299,6 +329,20 @@ class CarControllerParams:
 STEER_THRESHOLD = 120
 
 RAM_DT = {CAR.RAM_1500_5TH_GEN, }
+# Ram 1500 openpilot long: copy the DASM's latest DAS_3 counter into openpilot's DAS_3 on every frame. Off by default:
+# whether the truck prefers this (no jump at an emergency hand-over, but an occasional repeat or skip when the two
+# send phases drift) or openpilot's own sequence is a question for the supervised test (doc 05, A16).
+RAM_DT_DAS3_MIRROR_COUNTER = False
+# Ram 1500 long: send openpilot's copy of the DASM's DAS_4 (cluster ACC display). Everything but the engaged state,
+# icon, set speed and lead distance is the DASM's latest frame; the panda refuses anything else. Off: the DASM's own
+# DAS_4 reaches the truck (the panda forwards it once openpilot's copies stop), and the cluster shows ACC ready.
+RAM_DT_SEND_DAS4 = True
+# Ram 1500 long: send DAS_3 ACC_STANDSTILL and ACC_GO as the DASM does at a stop. On: without ACC_STANDSTILL the ESP
+# drops a stop hold about 4 s after the truck stops, although the request is still ACC_DECEL_REQ 1 at -2.0 m/s^2
+# (route 00000d67 at 831 s: brake pressure 2588 -> 3 in 2 s, then the truck rolled away from a red light). The DASM
+# sets ACC_STANDSTILL in every factory-ACC stop and holds for minutes (route 00000d5f). The panda allows the bits
+# only in the DASM's pattern (chrysler.h).
+RAM_DT_STANDSTILL_BITS = True
 RAM_HD = {CAR.RAM_HD_5TH_GEN, }
 RAM_CARS = RAM_DT | RAM_HD
 CUSW_CARS = {CAR.JEEP_CHEROKEE_5TH_GEN, }

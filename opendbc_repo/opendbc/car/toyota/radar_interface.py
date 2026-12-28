@@ -2,8 +2,63 @@
 from opendbc.can import CANParser
 from opendbc.car import Bus
 from opendbc.car.structs import RadarData
-from opendbc.car.toyota.values import DBC, ToyotaFlags
+from opendbc.car.toyota.values import CAR, DBC, ToyotaFlags
 from opendbc.car.interfaces import RadarInterfaceBase
+from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
+
+# TSS-P Camry (no 0x210 track list): the radar's own in-path target, 0x680 on bus 1 at 10 Hz, little-endian.
+# Validated against the camera lead on the owner's 2018 Camry (4 drives): distance from the front bumper,
+# lateral already left-positive, and the target's road speed (bits 31-41, offset 1024, 0.075 m/s; d72: within 0.57 m/s
+# of the distance slope, no offset). Closing speed = target speed - own speed (SPEED, 0xB4 bus 0); if that is
+# missing, the slope of distance over the last 0.6 s.
+# 0x681 (same layout) is the next car beyond that target: on 3 drives (d74-d76) it was always farther (median 16-33 m),
+# within ~0.4 m laterally and at the same speed, and each time the lead left (15/15) the new 0x680 distance was the
+# previous 0x681 distance. It is published as a second point; when 0x680 jumps to where 0x681 was, 0x680 takes over
+# 0x681's track id and history, so radard keeps tracking that car instead of starting a new track.
+INPATH_ADDR = 0x680
+NEXT_ADDR = 0x681
+SPEED_ADDR = 0xB4
+SPEED_TIMEOUT = 0.5         # s
+INPATH_MIN_SAMPLES_SPEED = 2
+INPATH_SLOPE_WINDOW = 0.6   # s
+INPATH_MIN_SAMPLES = 5
+INPATH_TIMEOUT = 0.35       # s without a valid frame: drop the point
+INPATH_JUMP = 3.0           # m between frames: a different target, new track
+INPATH_MAX_VREL = 30.0      # m/s
+
+
+def decode_inpath(dat: bytes):
+  r = int.from_bytes(dat[:8].ljust(8, b'\x00'), 'little')
+  if not ((r >> 60) & 1 and (r >> 62) & 1):
+    return None
+  d_rel = ((r >> 8) & 0x7FF) * 0.0625
+  lat = (r >> 20) & 0x7FF
+  y_rel = (lat - 2048 if lat & 0x400 else lat) * 0.015   # neighbouring lanes sit at 3.4 m; camera lead fit 0.0150-0.0152 (d98)
+  v_target = (((r >> 31) & 0x7FF) - 1024) * 0.075
+  return d_rel, y_rel, v_target
+
+
+def decode_speed(dat: bytes) -> float:
+  return ((dat[5] << 8) | dat[6]) * 0.01 / 3.6   # m/s
+
+
+def uses_inpath_target(CP, CP_SP) -> bool:
+  return (bool(CP_SP.flags & ToyotaFlagsSP.INPATH_RADAR_TARGET) and bool(CP_SP.flags & ToyotaFlagsSP.SMART_DSU) and
+          CP.carFingerprint == CAR.TOYOTA_CAMRY and CP.openpilotLongitudinalControl)
+
+
+class _Target:
+  def __init__(self):
+    self.hist: list[tuple[float, float]] = []
+    self.last_t = -1.0
+    self.y = 0.0
+    self.v_target = 0.0
+    self.track_id = -1
+    self.prev: tuple[int, list[tuple[float, float]], float] | None = None
+
+  def reset(self):
+    self.hist = []
+    self.last_t = -1.0
 
 
 def _create_radar_can_parser(CP):
@@ -32,8 +87,108 @@ class RadarInterface(RadarInterfaceBase):
 
     self.valid_cnt = {key: 0 for key in self.RADAR_A_MSGS}
 
-    self.rcp = None if CP.radarUnavailable else _create_radar_can_parser(CP)
+    self.inpath = uses_inpath_target(CP, CP_SP)
+    self.targets = {INPATH_ADDR: _Target(), NEXT_ADDR: _Target()}
+    self.ego_speed = 0.0
+    self.ego_speed_t = -1.0
+    self.inpath_now: float | None = None
+
+    self.rcp = None if (CP.radarUnavailable or self.inpath) else _create_radar_can_parser(CP)
     self.trigger_msg = self.RADAR_B_MSGS[-1]
+
+  def update(self, can_strings):
+    if not self.inpath:
+      return super().update(can_strings)
+
+    now = None
+    for nanos, frames in can_strings:
+      now = nanos * 1e-9
+      for addr, dat, src in frames:
+        if src == 1 and addr in self.targets:
+          self._inpath_frame(addr, now, decode_inpath(dat))
+        elif src == 0 and addr == SPEED_ADDR and len(dat) >= 7:
+          self.ego_speed = decode_speed(dat)
+          self.ego_speed_t = now
+    if now is not None:
+      self.inpath_now = now
+
+    # publish at 20 Hz like the base class (radard and the radarTracks rate check expect it)
+    self.frame += 1
+    if self.frame % 5 != 0:
+      return None
+    ret = RadarData()
+    pts = []
+    for addr in (INPATH_ADDR, NEXT_ADDR):   # the lead target first
+      tg = self.targets[addr]
+      if now is not None and tg.last_t >= 0 and now - tg.last_t > INPATH_TIMEOUT:
+        tg.reset()
+      pt = self._inpath_point(tg)
+      if pt is not None:
+        pts.append(pt)
+    ret.points = pts
+    return ret
+
+  def _inpath_frame(self, addr, t, meas):
+    tg = self.targets[addr]
+    if meas is None:
+      tg.reset()
+      return
+    d_rel, y_rel, v_target = meas
+    tg.v_target = v_target
+    if tg.hist and abs(d_rel - tg.hist[-1][1]) > INPATH_JUMP:
+      if addr == NEXT_ADDR:
+        tg.prev = (tg.track_id, tg.hist, tg.last_t)   # 0x681 may move on before 0x680 arrives at its old place
+      tg.hist = []
+    if not tg.hist:
+      handed = self._next_car_at(d_rel, t) if addr == INPATH_ADDR else None
+      if handed is not None:
+        # the lead left and the radar now reports the next car here: keep that car's track and history
+        tg.track_id, tg.hist = handed
+      else:
+        self.track_id += 1
+        tg.track_id = self.track_id
+    tg.hist.append((t, d_rel))
+    tg.hist = [h for h in tg.hist if h[0] > t - INPATH_SLOPE_WINDOW]
+    tg.last_t = t
+    tg.y = y_rel
+
+  def _next_car_at(self, d_rel, t):
+    nxt = self.targets[NEXT_ADDR]
+    for track_id, hist, last_t in ((nxt.track_id, nxt.hist, nxt.last_t), nxt.prev or (-1, [], -1.0)):
+      if hist and t - last_t < INPATH_TIMEOUT and abs(d_rel - hist[-1][1]) < INPATH_JUMP:
+        if hist is nxt.hist:
+          nxt.reset()
+        nxt.prev = None
+        return track_id, list(hist)
+    return None
+
+  def _inpath_point(self, tg):
+    h = tg.hist
+    now = self.inpath_now
+    speed_ok = now is not None and self.ego_speed_t >= 0 and now - self.ego_speed_t < SPEED_TIMEOUT
+    if speed_ok and len(h) >= INPATH_MIN_SAMPLES_SPEED:
+      pt = RadarData.RadarPoint()
+      pt.trackId = tg.track_id
+      pt.dRel = h[-1][1]
+      pt.yRel = tg.y
+      pt.vRel = max(-INPATH_MAX_VREL, min(INPATH_MAX_VREL, tg.v_target - self.ego_speed))
+      return pt
+    if len(h) < INPATH_MIN_SAMPLES:
+      return None   # new target: vision only until a closing speed can be estimated
+    t0 = h[-1][0]
+    ts = [x[0] - t0 for x in h]
+    ds = [x[1] for x in h]
+    mt, md = sum(ts) / len(ts), sum(ds) / len(ds)
+    den = sum((x - mt) ** 2 for x in ts)
+    if den <= 0:
+      return None
+    v_rel = sum((x - mt) * (y - md) for x, y in zip(ts, ds, strict=True)) / den
+    pt = RadarData.RadarPoint()
+    pt.trackId = tg.track_id
+    pt.dRel = ds[-1]
+    pt.yRel = tg.y
+    pt.vRel = max(-INPATH_MAX_VREL, min(INPATH_MAX_VREL, v_rel))
+    return pt
 
   def _update(self, rcp, updated_messages):
     ret = RadarData()

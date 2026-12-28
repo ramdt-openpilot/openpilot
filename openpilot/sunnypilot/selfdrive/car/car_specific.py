@@ -30,7 +30,8 @@ class CarSpecificEventsSP:
     if self.CP.brand == 'chrysler':
       if self.CP.carFingerprint in RAM_DT:
         # remove belowSteerSpeed event from CarSpecificEvents as RAM_DT uses a different logic
-        if events.has(EventName.belowSteerSpeed):
+        # (lowSpeedAlert is only set by the U-turn fix: steering is off until the arming speed, so that one stays)
+        if events.has(EventName.belowSteerSpeed) and not CS.lowSpeedAlert:
           events.remove(EventName.belowSteerSpeed)
 
         # TODO-SP: use if/elif to have the gear shifter condition takes precedence over the speed condition

@@ -29,6 +29,11 @@ V_EGO_STATIONARY = 4.   # no stationary object flag below this speed
 
 RADAR_TO_CAMERA = 1.52  # RADAR is ~ 1.5m ahead from center of mesh frame
 
+# Some driving models put out absurd lead uncertainties (Chronos 1.1: e^11 m). Distance and speed then stop counting in
+# the match and the car beyond the lead can win on lateral position alone, so cap them well above the normal range.
+MAX_LEAD_X_STD = 10.  # m
+MAX_LEAD_V_STD = 5.   # m/s
+
 
 class KalmanParams:
   def __init__(self, dt: float):
@@ -118,23 +123,22 @@ def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks
   offset_vision_dist = lead.x[0] - RADAR_TO_CAMERA
 
   def prob(c):
-    prob_d = laplacian_pdf(c.dRel, offset_vision_dist, lead.xStd[0])
+    prob_d = laplacian_pdf(c.dRel, offset_vision_dist, min(lead.xStd[0], MAX_LEAD_X_STD))
     prob_y = laplacian_pdf(c.yRel, -lead.y[0], lead.yStd[0])
-    prob_v = laplacian_pdf(c.vRel + v_ego, lead.v[0], lead.vStd[0])
+    prob_v = laplacian_pdf(c.vRel + v_ego, lead.v[0], min(lead.vStd[0], MAX_LEAD_V_STD))
 
     # This isn't exactly right, but it's a good heuristic
     return prob_d * prob_y * prob_v
 
-  track = max(tracks.values(), key=prob)
-
-  # if no 'sane' match is found return -1
+  # if no 'sane' match is found return None
   # stationary radar points can be false positives
-  dist_sane = abs(track.dRel - offset_vision_dist) < max([(offset_vision_dist)*.25, 5.0])
-  vel_sane = (abs(track.vRel + v_ego - lead.v[0]) < 10) or (v_ego + track.vRel > 3)
-  if dist_sane and vel_sane:
-    return track
-  else:
-    return None
+  def sane(c):
+    dist_sane = abs(c.dRel - offset_vision_dist) < max([(offset_vision_dist)*.25, 5.0])
+    vel_sane = (abs(c.vRel + v_ego - lead.v[0]) < 10) or (v_ego + c.vRel > 3)
+    return dist_sane and vel_sane
+
+  # only compare the sane ones: a better-scoring track that is not sane must not hide the lead's own track
+  return max((c for c in tracks.values() if sane(c)), key=prob, default=None)
 
 
 def get_RadarState_from_vision(lead_msg: capnp._DynamicStructReader, v_ego: float, model_v_ego: float, lead_prob: float):

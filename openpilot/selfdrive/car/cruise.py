@@ -4,6 +4,7 @@ import numpy as np
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.car.cruise_ext import VCruiseHelperSP
+from openpilot.sunnypilot.selfdrive.car.toyota_low_speed import LowSpeedCap, cap_available, read_enabled
 
 
 # WARNING: this value was determined based on the model's training distribution,
@@ -37,6 +38,9 @@ class VCruiseHelper(VCruiseHelperSP):
     self.v_cruise_kph_last = 0
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
+    # Toyota virtual set speed below the 28 mph cruise minimum, from the stalk (toyota_low_speed.py); read once per drive
+    self.low_speed = LowSpeedCap() if cap_available(CP) and read_enabled() else None
+    self.toyota_pcm_status = 0  # PCM_CRUISE.CRUISE_STATE, set by card.py
 
   @property
   def v_cruise_initialized(self):
@@ -58,6 +62,13 @@ class VCruiseHelper(VCruiseHelperSP):
       else:
         self.v_cruise_kph = CS.cruiseState.speed * CV.MS_TO_KPH
         self.v_cruise_cluster_kph = CS.cruiseState.speedCluster * CV.MS_TO_KPH
+        if self.low_speed is not None:
+          cap_mph = self.low_speed.update(CS.cruiseState.enabled, CS.cruiseState.speedCluster * CV.MS_TO_MPH,
+                                          self.toyota_pcm_status, CS.vEgo * CV.MS_TO_MPH)
+          if cap_mph is not None and self.v_cruise_kph > 0:
+            # dash 28 is SET_SPEED 43 km/h (26.7 mph): the target never rises above the car's, the display shows the step
+            self.v_cruise_kph = min(self.v_cruise_kph, cap_mph * CV.MPH_TO_KPH)
+            self.v_cruise_cluster_kph = cap_mph * CV.MPH_TO_KPH
         if CS.cruiseState.speed == 0:
           self.v_cruise_kph = V_CRUISE_UNSET
           self.v_cruise_cluster_kph = V_CRUISE_UNSET

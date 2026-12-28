@@ -10,6 +10,7 @@ from opendbc.car.chrysler.carcontroller import torque_base, torque_gain
 from opendbc.car.chrysler.interface import CarInterface
 from opendbc.car.chrysler.values import CAR, DBC, CarControllerParams, ChryslerSafetyFlags
 from opendbc.sunnypilot.car.chrysler.mads import MadsDataSP
+from opendbc.sunnypilot.car.chrysler.values_ext import ChryslerFlagsSP
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
@@ -20,6 +21,205 @@ def _params(candidate, alpha_long):
   CP_SP = CarInterface.get_params_sp(CP, candidate, fingerprint, [], alpha_long=alpha_long, is_release_sp=False, docs=False)
   return CP, CP_SP
 
+
+class TestRam1500LkasArming(unittest.TestCase):
+  """Ram 1500: LKAS arms when the truck passes the EPS arming speed (14.5 m/s on later EPS firmware), with
+  openpilot longitudinal on or off. With long on, minEnableSpeed is -1; arming from it meant LKAS never armed."""
+
+  @staticmethod
+  def _arm_trace(CP, CP_SP, speeds, gear=structs.CarState.GearShifter.drive, overrides=None):
+    from types import SimpleNamespace
+    from opendbc.sunnypilot.car.chrysler.carcontroller_ext import CarControllerExt
+    ext = CarControllerExt(CP, CP_SP)
+    CC = structs.CarControl(latActive=True)
+    bit, out = False, []
+    for i, v in enumerate(speeds):
+      CS = SimpleNamespace(out=SimpleNamespace(vEgo=v, gearShifter=gear),
+                           ram_dt_eps_override=bool(overrides is not None and overrides[i]), ram_dt_steering_off=False)
+      bit = ext.get_lkas_control_bit(CS, CC, bit)
+      out.append(bit)
+    return out
+
+  def test_arms_passing_33_mph_with_and_without_long(self):
+    ramp = [i * 0.1 for i in range(200)]  # 0 to 19.9 m/s in 0.1 m/s steps
+    for alpha_long in (False, True):
+      with self.subTest(alpha_long=alpha_long):
+        CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long)
+        self.assertEqual(CP.openpilotLongitudinalControl, alpha_long)
+        trace = self._arm_trace(CP, CP_SP, ramp)
+        first = trace.index(True)
+        self.assertAlmostEqual(ramp[first], 14.5, delta=0.05)
+        self.assertTrue(all(trace[first:]), "stays armed above the arming speed")
+        # once armed it holds while slowing (the EPS itself cuts out at low speed)
+        down = self._arm_trace(CP, CP_SP, ramp + ramp[::-1])
+        self.assertTrue(all(down[first:]))
+
+  def test_not_armed_below_arming_speed_or_out_of_drive(self):
+    for alpha_long in (False, True):
+      with self.subTest(alpha_long=alpha_long):
+        CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long)
+        self.assertFalse(any(self._arm_trace(CP, CP_SP, [i * 0.1 for i in range(140)])))
+        self.assertFalse(any(self._arm_trace(CP, CP_SP, [14.6, 14.7], gear=structs.CarState.GearShifter.neutral)))
+
+  def test_request_drops_while_driver_overrides_idle_eps(self):
+    # Route 00000d8b, 840 s: request left on while the driver held full lock against an idle EPS, which then faulted.
+    speeds = [14.6, 10., 2., 0.5, 0.5, 0.5, 5., 13., 14.6]
+    override = [0, 0, 0, 1, 1, 0, 0, 0, 0]
+    for alpha_long in (False, True):
+      with self.subTest(alpha_long=alpha_long):
+        CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long)
+        self.assertFalse(CP_SP.flags & ChryslerFlagsSP.RAM_DT_UTURN_FIX)
+        self.assertEqual(self._arm_trace(CP, CP_SP, speeds, overrides=override), [True] * 9)  # off by default: unchanged
+        CP_SP.flags |= ChryslerFlagsSP.RAM_DT_UTURN_FIX.value
+        self.assertEqual(self._arm_trace(CP, CP_SP, speeds, overrides=override),
+                         [True, True, True, False, False, False, False, False, True])
+
+  def test_notice_whenever_steering_waits_for_the_arming_speed(self):
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, True)
+    from types import SimpleNamespace
+    from opendbc.sunnypilot.car.chrysler.carcontroller_ext import CarControllerExt
+    G = structs.CarState.GearShifter
+    steps = [(0., G.park, 0, 0), (5., G.drive, 0, 1), (14.6, G.drive, 0, 0), (1., G.drive, 0, 0), (0.5, G.drive, 1, 1), (10., G.drive, 0, 1),
+             (14.6, G.drive, 0, 0), (0., G.reverse, 0, 0), (5., G.drive, 0, 1)]
+    for fix_on in (False, True):
+      CP_SP.flags = ChryslerFlagsSP.RAM_DT_UTURN_FIX.value if fix_on else 0
+      ext, bit, seen = CarControllerExt(CP, CP_SP), False, []
+      CS = SimpleNamespace(ram_dt_steering_off=False)
+      for v, gear, override, _ in steps:
+        CS.out, CS.ram_dt_eps_override = SimpleNamespace(vEgo=v, gearShifter=gear), bool(override)
+        bit = ext.get_lkas_control_bit(CS, structs.CarControl(latActive=True), bit)
+        seen.append(int(CS.ram_dt_steering_off))
+      self.assertEqual(seen, [s[3] if fix_on else 0 for s in steps])
+
+  def test_uturn_fix_leaves_steer_from_zero_eps_alone(self):
+    # These EPS versions steer to 0 and arm at 0: a drop there would only come back at a standstill.
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, True)
+    CP.carFw = [structs.CarParams.CarFw(ecu="eps", fwVersion=b"68273275AF")]
+    CP_SP.flags |= ChryslerFlagsSP.RAM_DT_UTURN_FIX.value
+    self.assertEqual(self._arm_trace(CP, CP_SP, [0., 5., 5., 5.], overrides=[0, 0, 1, 0]), [True] * 4)
+
+  def test_eps_override_from_can(self):
+    # Only an override of an EPS that is not steering for us counts; steering against LKAS at speed is unchanged.
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, True)
+    CI = CarInterface(CP, CP_SP)
+    packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+    for n, (override, active, expected) in enumerate([(0, 0, False), (1, 0, True), (1, 2, False), (0, 2, False), (1, 0, True)]):
+      with self.subTest(override=override, active=active):
+        msg = packer.make_can_msg("EPS_3", 0, {"Driver_Override": override, "Activation_Status": active, "COUNTER": n})
+        for _ in range(3):
+          CI.update([(int((n + 1) * 1e7), [msg])])
+        self.assertEqual(CI.CS.ram_dt_eps_override, expected)
+
+  def test_controller_sends_no_request_or_torque_while_overridden(self):
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, True)
+    CI = CarInterface(CP, CP_SP)
+    CP_SP.flags |= ChryslerFlagsSP.RAM_DT_UTURN_FIX.value  # set after the interface exists, as card.py does
+    parser = CANParser(DBC[CP.carFingerprint][Bus.pt], [("LKAS_COMMAND", 0)], 0)
+    CC = structs.CarControl(latActive=True)
+    CC.actuators.torque = 0.5
+
+    def request(v, override, frames):
+      out = []
+      for _ in range(frames):
+        CI.CS.out.vEgo, CI.CS.out.gearShifter = v, structs.CarState.GearShifter.drive
+        CI.CS.ram_dt_eps_override = override
+        _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+        for m in sends:
+          if m[0] == 166:
+            parser.update([(1, [m])])
+            out.append((int(parser.vl["LKAS_COMMAND"]["LKAS_CONTROL_BIT"]), int(parser.vl["LKAS_COMMAND"]["STEERING_TORQUE"])))
+      return out
+
+    CI.CC.last_lkas_falling_edge = -1000
+    self.assertEqual(request(14.7, False, 20)[-1][0], 2)  # armed and steering
+    self.assertNotEqual(request(1.0, False, 20)[-1][1], 0)
+    dropped = request(0.5, True, 4)
+    self.assertEqual(set(dropped), {(0, 0)})  # from the first frame, well inside the 0.66 s
+    self.assertEqual(set(request(0.5, False, 10)), {(0, 0)})  # and stays off until the arming speed
+    self.assertTrue(CI.update([])[0].lowSpeedAlert)  # the driver is told
+    self.assertEqual(request(14.7, False, 250)[-1][0], 2)
+    self.assertFalse(CI.update([])[0].lowSpeedAlert)  # the notice goes away once steering is requested again
+
+  def test_arm_from_zero_eps_firmware(self):
+    from opendbc.sunnypilot.car.chrysler.values_ext import ram_dt_lkas_arm_speed
+    fw = [structs.CarParams.CarFw(ecu="eps", fwVersion=b"68273275AF")]
+    self.assertEqual(ram_dt_lkas_arm_speed(fw), 0.)
+    self.assertEqual(ram_dt_lkas_arm_speed([structs.CarParams.CarFw(ecu="eps", fwVersion=b"68585109AB")]), 14.5)
+
+
+class TestRam1500PersonalitySync(unittest.TestCase):
+  """openpilot's follow personality follows the truck's 4-step setting: both wheel buttons work, no wrap-around."""
+
+  @staticmethod
+  def _run(setting_seq, start_bars, lag=6):
+    """Simulate selfdrived: each gapAdjustCruise release steps the personality down one, wrapping; the new bars
+    reach the car code `lag` frames later. Returns openpilot's bars at each frame."""
+    sync = chryslercan.RamDtPersonalitySync()
+    personality = start_bars - 1
+    pending = []  # (frame it lands, bars)
+    seen_bars, out = start_bars, []
+    for frame, setting in enumerate(setting_seq):
+      while pending and pending[0][0] <= frame:
+        seen_bars = pending.pop(0)[1]
+      if sync.update(setting, seen_bars):
+        personality = (personality - 1) % 3
+        pending.append((frame + lag, personality + 1))
+      out.append(personality + 1)
+    return out
+
+  def test_converges_to_the_truck_setting_from_any_start(self):
+    for setting, want in chryslercan.RAM_DT_SETTING_TO_BARS.items():
+      for start in (1, 2, 3):
+        with self.subTest(setting=setting, start=start):
+          bars = self._run([setting] * 300, start)
+          self.assertEqual(bars[-1], want)
+          self.assertLessEqual(bars.index(want), 120, "within about 1 s")
+          self.assertTrue(all(b == want for b in bars[bars.index(want):]), "no overshoot or later change")
+
+  def test_follows_presses_both_ways_without_wrapping(self):
+    # closer, closer, closer (stays at closest), then farther x3
+    seq = [3] * 200 + [2] * 200 + [1] * 200 + [0] * 200 + [0] * 200 + [1] * 200 + [2] * 200 + [3] * 200
+    bars = self._run(seq, 3)
+    for i, setting in enumerate(seq):
+      if i % 200 == 199:
+        self.assertEqual(bars[i], chryslercan.RAM_DT_SETTING_TO_BARS[setting], f"frame {i}")
+
+  def test_one_visible_change_per_setting_change(self):
+    # route 00000d68: one step farther went aggressive -> relaxed -> standard, 0.5 s apart, both on screen. Now the
+    # in-between personality lasts at most one frame.
+    for lag in (1, 6):
+      for start in (1, 2, 3):
+        for setting, want in chryslercan.RAM_DT_SETTING_TO_BARS.items():
+          with self.subTest(lag=lag, start=start, setting=setting):
+            bars = self._run([setting] * 200, start, lag=lag)
+            between = [b for b in bars if b not in (start, want)]
+            self.assertLessEqual(len(between), 1)
+            self.assertEqual(bars[-1], want)
+            self.assertLessEqual(bars.index(want), 3)
+
+  def test_nothing_with_acc_off_or_unknown_bars(self):
+    sync = chryslercan.RamDtPersonalitySync()
+    self.assertFalse(any(sync.update(None, 3) for _ in range(200)))
+    self.assertFalse(any(sync.update(0, 0) for _ in range(200)))
+
+  def test_follow_setting_reaches_the_planner(self):
+    # CarStateSP.followDistanceSetting: the truck's setting 1-4 (0 with ACC off), only for Ram 1500 openpilot long
+    for candidate, alpha_long in ((CAR.RAM_1500_5TH_GEN, True), (CAR.RAM_1500_5TH_GEN, False), (CAR.RAM_HD_5TH_GEN, True)):
+      packer = CANPacker(DBC[candidate][Bus.pt])
+      CP, CP_SP = _params(candidate, alpha_long=alpha_long)
+      CI = CarInterface(CP, CP_SP)
+      CI.update([])
+      for hud, cfg, want in ((0, 1, 0), (0, 2, 1), (0, 3, 2), (1, 0, 3), (1, 1, 4), (3, 0, 1), (3, 1, 2), (2, 3, 4)):
+        with self.subTest(candidate=candidate, alpha_long=alpha_long, hud=hud, cfg=cfg):
+          das4 = packer.make_can_msg("DAS_4", 2, {"ACC_HUD_MODE": hud, "ACC_DISTANCE_CONFIG_2": cfg})
+          _, CS_SP = CI.update([(0, [das4])])
+          ram_dt_long = candidate == CAR.RAM_1500_5TH_GEN and alpha_long
+          self.assertEqual(CS_SP.followDistanceSetting, want if ram_dt_long else 0)
+
+  def test_distance_setting_decode(self):
+    # byte 5 low nibble from the owner's drives: 1 off, 2 + setting ready, 8/12 + setting engaged
+    for hud, cfg, want in ((0, 1, None), (0, 2, 0), (1, 1, 3), (2, 0, 0), (2, 3, 3), (3, 2, 2)):
+      self.assertEqual(chryslercan.ram_dt_distance_setting({"ACC_HUD_MODE": hud, "ACC_DISTANCE_CONFIG_2": cfg}), want)
 
 class TestChryslerLongitudinal(unittest.TestCase):
   def test_off_by_default(self):
@@ -46,7 +246,9 @@ class TestChryslerLongitudinal(unittest.TestCase):
         self.assertAlmostEqual(CP.longitudinalTuning.kiV[0], 0.3)
         accel_min, accel_max = CarInterface.get_pid_accel_limits(CP, CP_SP, 20., 25.)
         self.assertEqual(accel_min, p.ACCEL_MIN)
-        self.assertAlmostEqual(accel_max, pid_accel_max)
+        # Ram 1500 local prototype: its own planner cap (doc 08 section 6d).
+        want_max = p.ACCEL_MAX_RAM_DT if candidate == CAR.RAM_1500_5TH_GEN else pid_accel_max
+        self.assertAlmostEqual(accel_max, want_max)
         self.assertLess(accel_max, p.ACCEL_MAX)
 
     for candidate in (CAR.CHRYSLER_PACIFICA_2018, CAR.JEEP_GRAND_CHEROKEE):
@@ -57,7 +259,11 @@ class TestChryslerLongitudinal(unittest.TestCase):
   def test_launch_accel_cap(self):
     p = CarControllerParams
     line_cap = (p.MAX_TORQUE_CMD - p.TORQUE_OFFSET) / p.TORQUE_FROM_ACCEL
-    for candidate in (CAR.RAM_1500_5TH_GEN, CAR.RAM_HD_5TH_GEN):
+    # Ram 1500 (DT): its own flat cap at every speed; the HD launch cap does not apply.
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=True)
+    for v in np.linspace(0., 40., 41):
+      self.assertEqual(CarInterface.get_pid_accel_limits(CP, CP_SP, float(v), 25.), (p.ACCEL_MIN, p.ACCEL_MAX_RAM_DT))
+    for candidate in (CAR.RAM_HD_5TH_GEN,):
       CP, CP_SP = _params(candidate, alpha_long=True)
       caps = {v: CarInterface.get_pid_accel_limits(CP, CP_SP, v, 25.)[1] for v in (0., 3., 6., 9.7, 13.4, 20., 30.)}
       self.assertAlmostEqual(caps[0.], p.LAUNCH_ACCEL_MAX[0])
@@ -163,31 +369,18 @@ class TestChryslerLongitudinal(unittest.TestCase):
     self.assertFalse(CS.cruiseState.available)
     self.assertTrue(CS.cruiseState.enabled)
 
-  def test_stock_acc_cancel_rate_limit(self):
-    # Ram 1500 long keeps the standalone stock-ACC cancel (the panda still forwards its buttons).
-    # Ram HD long sends it in the mirrored button frame instead, see TestChryslerCruiseButtonMirror.
+  def test_ram1500_long_has_no_standalone_cancel(self):
+    # Ram 1500 long, like the HD, cancels stock ACC only inside the mirrored copy of a real button frame
+    # (TestChryslerRamDTCruiseButtonMirror). With no real frame there is nothing to copy, so nothing is sent:
+    # never a frame of openpilot's own with a counter the wheel module did not send.
     CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=True)
     CI = CarInterface(CP, CP_SP)
     CI.update([])
     self.assertEqual(CI.CS.cruise_btns, "CRUISE_BUTTONS")
-    CI.CS.stock_acc_active = True
     CC = structs.CarControl()
-    sent_at = []
-    for i in range(20):
-      _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
-      buttons = [msg for msg in sends if msg[0] == 0xB1]
-      if not buttons:
-        continue
-      self.assertEqual(len(buttons), 1)
-      addr, dat, bus = buttons[0]
-      self.assertEqual(bus, 2)
-      self.assertEqual(dat[0] & 0x1, 1)
-      sent_at.append(i)
-    # Shared with the existing button path: (frame - last) * 0.01 > 0.05, so every 6 frames.
-    self.assertEqual(sent_at, [6, 12, 18])
-
-    CI.CS.stock_acc_active = False
-    for _ in range(20):
+    CC.cruiseControl.cancel = True
+    for _ in range(40):
+      CI.CS.stock_acc_active = True
       _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
       self.assertFalse(any(msg[0] == 0xB1 for msg in sends))
 
@@ -958,8 +1151,12 @@ class TestChryslerLongitudinal(unittest.TestCase):
     CC.enabled = True
     CC.longActive = True
     CC.actuators.longControlState = LongCtrlState.pid
-    for a, want in ((-0.4, -16.0), (self.A_ENTER, 200.0 + 540.0 * self.A_ENTER), (-0.6, -60.0), (-0.1, 146.0),
-                    (self.A_EXIT, 200.0 + 540.0 * self.A_EXIT)):
+    # Ram 1500 local prototype: the plain request uses the 1500 map (121 + 335 * a at 25 m/s), floored at -60.
+
+    def dt(a):
+      return max(torque_base(25.0, True) + torque_gain(25.0, True) * a, -60.0)
+    for a, want in ((-0.4, dt(-0.4)), (self.A_ENTER, dt(self.A_ENTER)), (-0.6, dt(-0.6)), (-0.1, dt(-0.1)),
+                    (self.A_EXIT, dt(self.A_EXIT))):
       CC.actuators.accel = a
       for _ in range(20):
         CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
@@ -1519,12 +1716,17 @@ class TestChryslerCruiseButtonMirror(unittest.TestCase):
   """Ram HD long: the panda does not forward the wheel buttons to the stock ACC module, so openpilot
   sends a copy of every real frame, with SET cleared and the real counter."""
 
+  CAR_MODEL = CAR.RAM_HD_5TH_GEN
+  DBC_NAME = "chrysler_ram_hd_generated"
+  ADDR = 0x23A
+  REAL = REAL_FRAMES
+
   def setUp(self):
-    self.packer = CANPacker(DBC[CAR.RAM_HD_5TH_GEN][Bus.pt])
+    self.packer = CANPacker(DBC[self.CAR_MODEL][Bus.pt])
 
   def _real(self, byte0, byte1, counter):
     """Signal values of a real frame, as the CarState parser reports them."""
-    parser = CANParser("chrysler_ram_hd_generated", [("CRUISE_BUTTONS", 50)], 0)
+    parser = CANParser(self.DBC_NAME, [("CRUISE_BUTTONS", 50)], 0)
     values = {sig: (byte0 >> bit) & 1 for sig, bit in zip(BTN_SIGNALS[:7], (0, 1, 2, 3, 4, 6, 7), strict=True)}
     values["ACC_Distance_Inc"] = byte1 & 1
     values["ACC_Buttons_Spare_5"] = (byte0 >> 5) & 1
@@ -1538,12 +1740,12 @@ class TestChryslerCruiseButtonMirror(unittest.TestCase):
   def _mirror(self, byte0, byte1, counter, cancel=False):
     real = self._real(byte0, byte1, counter)
     addr, dat, bus = chryslercan.create_cruise_buttons_mirror(self.packer, "CRUISE_BUTTONS", 2, real, cancel)
-    self.assertEqual((addr, bus, len(dat)), (0x23A, 2, 3))
+    self.assertEqual((addr, bus, len(dat)), (self.ADDR, 2, 3))
     return dat
 
   def test_dbc_signals_cover_every_bit_but_the_checksum(self):
     # byte 0 is fully named, byte 1 low nibble and the counter nibble, byte 2 is the checksum
-    parser = CANParser("chrysler_ram_hd_generated", [("CRUISE_BUTTONS", 50)], 0)
+    parser = CANParser(self.DBC_NAME, [("CRUISE_BUTTONS", 50)], 0)
     self.assertEqual(set(parser.vl["CRUISE_BUTTONS"]), set(chryslercan.CRUISE_BUTTON_SIGNALS) | {"CHECKSUM"})
 
   def test_mask_clears_set_bits_for_every_byte0_value(self):
@@ -1564,7 +1766,7 @@ class TestChryslerCruiseButtonMirror(unittest.TestCase):
       self.assertEqual(dat[2], _crc8_j1850(dat[:2]))
 
   def test_real_log_frames(self):
-    for name, frames in REAL_FRAMES.items():
+    for name, frames in self.REAL.items():
       for hexdat in frames:
         real = bytes.fromhex(hexdat)
         self.assertEqual(real[2], _crc8_j1850(real[:2]), (name, hexdat))  # the log frames carry this checksum
@@ -1600,10 +1802,10 @@ class TestChryslerCruiseButtonMirror(unittest.TestCase):
     return self.packer.make_can_msg("CRUISE_BUTTONS", 0, values)
 
   def _cycle(self, CI, frames, CC=None):
-    """One controller cycle: the real frames of this cycle arrive, then the controller runs. Returns the 0x23A sends."""
+    """One controller cycle: the real frames of this cycle arrive, then the controller runs. Returns the button sends."""
     CI.update([(0, frames)] if frames else [])
     _, sends = CI.apply((CC or structs.CarControl()).as_reader(), structs.CarControlSP(), 0)
-    return [msg for msg in sends if msg[0] == 0x23A]
+    return [msg for msg in sends if msg[0] == self.ADDR]
 
   def test_one_copy_per_real_frame_with_the_real_counter(self):
     CI = self._hd_long()
@@ -1663,7 +1865,7 @@ class TestChryslerCruiseButtonMirror(unittest.TestCase):
       CI.update([(0, real)] if real else [])
       CI.CS.stock_acc_active = True
       _, sends = CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
-      out = [msg for msg in sends if msg[0] == 0x23A]
+      out = [msg for msg in sends if msg[0] == self.ADDR]
       if not real:
         self.assertEqual(out, [])  # never a second, standalone frame between the real ones
         continue
@@ -1676,7 +1878,7 @@ class TestChryslerCruiseButtonMirror(unittest.TestCase):
     CI.update([(0, [self._real_frame(0, counter)])])
     CI.CS.stock_acc_active = False
     _, sends = CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
-    out = [msg for msg in sends if msg[0] == 0x23A]
+    out = [msg for msg in sends if msg[0] == self.ADDR]
     self.assertEqual(out[0][1][0], 0x00)
 
   def test_cancel_request_from_openpilot_goes_through_the_same_frame(self):
@@ -1717,8 +1919,17 @@ class TestChryslerCruiseButtonMirror(unittest.TestCase):
       CI.update([(0, [packer.make_can_msg(CI.CS.cruise_btns, 0, {"ACC_Accel": 1, "COUNTER": counter % 16})])])
       _, sends = CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
       self.assertFalse(any(msg[0] in (0x23A, 0x23B) for msg in sends))
-    # Ram 1500 and Pacifica keep their own paths.
-    for candidate in (CAR.RAM_1500_5TH_GEN, CAR.CHRYSLER_PACIFICA_2018):
+    # Ram 1500 with stock longitudinal: the same.
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=False)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    p = CANPacker(DBC[CAR.RAM_1500_5TH_GEN][Bus.pt])
+    for counter in range(1, 20):
+      CI.update([(0, [p.make_can_msg("CRUISE_BUTTONS", 0, {"ACC_Accel": 1, "COUNTER": counter % 16})])])
+      _, sends = CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
+      self.assertFalse(any(msg[0] == 0xB1 for msg in sends))
+    # Pacifica keeps its own path.
+    for candidate in (CAR.CHRYSLER_PACIFICA_2018,):
       CP, CP_SP = _params(candidate, alpha_long=True)
       CI = CarInterface(CP, CP_SP)
       CI.update([])
@@ -1727,6 +1938,45 @@ class TestChryslerCruiseButtonMirror(unittest.TestCase):
         CI.update([(0, [p.make_can_msg("CRUISE_BUTTONS", 0, {"ACC_Accel": 1, "COUNTER": counter % 16})])])
         _, sends = CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
         self.assertFalse(any(msg[2] == 2 and len(msg[1]) == 3 and msg[1][0] == 0 for msg in sends), candidate)
+
+
+# Ram 1500 wheel-button frames from the owner's drives (bus 0, 0xB1); the checksums are the log's own.
+REAL_FRAMES_RAM_DT = {
+  "idle": ["0000be", "0001a3", "001073", "00116e"],
+  "on_off": ["800077", "8010ba", "8020f0", "80303d"],
+  "decel": ["0800e4", "081029", "082063", "0830ae"],
+  "accel": ["040093", "04105e", "042014", "0430d9"],
+  "resume": ["10000a", "1010c7", "10208d", "103040"],
+}
+
+
+class TestChryslerRamDTCruiseButtonMirror(TestChryslerCruiseButtonMirror):
+  """Ram 1500 long: the same block-and-mirror path as the HD, on 0xB1 (same layout and checksum)."""
+
+  CAR_MODEL = CAR.RAM_1500_5TH_GEN
+  DBC_NAME = "chrysler_ram_dt_generated"
+  ADDR = 0xB1
+  REAL = REAL_FRAMES_RAM_DT
+
+  def _hd_long(self, fingerprint=None):
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=True)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    self.assertEqual(CI.CS.cruise_btns, "CRUISE_BUTTONS")
+    return CI
+
+  def test_real_log_frames(self):
+    super().test_real_log_frames()
+    # "idle" includes frames with ACC_Distance_Inc (byte 1 bit 0) set: copied as is
+    self.assertEqual(self._mirror(0x00, 1, 0), bytes.fromhex("0001a3"))
+
+  @unittest.skip("Ram HD only: the 1500 has a single button address")
+  def test_alt_buttons_address(self):
+    pass
+
+  @unittest.skip("covered once, in the HD class")
+  def test_other_configurations_are_unchanged(self):
+    pass
 
 
 class TestChryslerCreepGovernor(unittest.TestCase):
@@ -2160,18 +2410,26 @@ class TestChryslerDas4Icon(unittest.TestCase):
           self.assertEqual(dat[7], 0xFE)
 
   def test_other_cars_unchanged(self):
-    # Ram 1500 openpilot long: byte 5 stays 0x80, byte 7 0, ACC_STATE 3 only when enabled (as before).
+    # Ram 1500: openpilot's DAS_4 is only ever a copy of a DASM frame (TestChryslerRamDTDas4Copy). With no DASM
+    # DAS_4 received there is nothing to copy and nothing is sent. Checked for main-on-only and engaged.
     def main_on_only(CI, CC):
       CI.CS.stock_acc_available = True
       CC.hudControl.leadDistanceBars = 3
-    dat = self._das4_from_controller(CAR.RAM_1500_5TH_GEN, main_on_only)
-    self.assertEqual((dat[4], dat[5], dat[7]), (0x00, 0x80, 0x00))
 
     def engaged(CI, CC):
       CC.enabled = CC.longActive = True
       CC.hudControl.leadDistanceBars = 3
-    dat = self._das4_from_controller(CAR.RAM_1500_5TH_GEN, engaged)
-    self.assertEqual((dat[4], dat[5], dat[7]), (0x40, 0x80, 0x00))
+    for setup in (main_on_only, engaged):
+      CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=True)
+      CI = CarInterface(CP, CP_SP)
+      CI.update([])
+      CI.CS.out.vEgo = 10.0
+      CC = structs.CarControl()
+      CC.actuators.longControlState = LongCtrlState.pid
+      setup(CI, CC)
+      for _ in range(20):
+        _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+        self.assertFalse([a for a, d, b in sends if a == 0xE8], setup.__name__)
     # stock longitudinal Ram HD: no DAS_4 at all
     CP, CP_SP = _params(CAR.RAM_HD_5TH_GEN, alpha_long=False)
     CI = CarInterface(CP, CP_SP)
@@ -2349,3 +2607,462 @@ class TestChryslerRamHdLaneKeepIcon(unittest.TestCase):
         CC.actuators.torque = 1.0
     frames, _ = self._run(CAR.CHRYSLER_PACIFICA_2018, self._steering, n=450, step=sat)
     self.assertEqual(frames[-1], "0200030700000000")
+
+
+class TestChryslerRamDTLongitudinal(unittest.TestCase):
+  """Ram 1500 (DT) local prototype: own torque map, 480 Nm cap, 1500 brake torque, no DAS_5 from openpilot, and
+  DAS_4 only as a copy of the DASM's (TestChryslerRamDTDas4Copy)."""
+
+  def _ci(self, vego):
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=True)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    CI.CS.out.vEgo = vego
+    CC = structs.CarControl()
+    CC.enabled = True
+    CC.longActive = True
+    CC.actuators.longControlState = LongCtrlState.pid
+    return CI, CC
+
+  def _run(self, CI, CC, n):
+    das3 = []
+    addrs = set()
+    for _ in range(n):
+      _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+      for addr, dat, _bus in sends:
+        addrs.add(addr)
+        if addr == 0x99:
+          das3.append(dat)
+    return das3, addrs
+
+  @staticmethod
+  def _torque(dat):
+    return (((dat[0] & 0x1F) << 8) | dat[1]) * 0.25 - 500.0
+
+  def test_dt_map_values(self):
+    p = CarControllerParams
+    for bp, base, gain in zip(p.TORQUE_MAP_BP, p.TORQUE_BASE_RAM_DT, p.TORQUE_GAIN_RAM_DT, strict=True):
+      self.assertEqual(torque_base(bp, ram_dt=True), base)
+      self.assertEqual(torque_gain(bp, ram_dt=True), gain)
+    self.assertTrue(all(b >= a for a, b in zip(p.TORQUE_BASE_RAM_DT, p.TORQUE_BASE_RAM_DT[1:], strict=False)))
+    self.assertTrue(all(b >= a for a, b in zip(p.TORQUE_GAIN_RAM_DT, p.TORQUE_GAIN_RAM_DT[1:], strict=False)))
+    # The 1500 asks for less torque per m/s^2 than the HD map at every breakpoint.
+    for g_dt, g_hd in zip(p.TORQUE_GAIN_RAM_DT, p.TORQUE_GAIN, strict=True):
+      self.assertLess(g_dt, g_hd)
+    # The HD map is unchanged by default.
+    self.assertEqual(torque_base(12.5), 42.5)
+
+  def test_dt_controller_uses_dt_map_and_500nm_panda_cap(self):
+    p = CarControllerParams
+    for vego in (2.5, 7.5, 12.5, 20.0, 30.0):
+      for accel in (0.0, 0.5, 1.0, 3.0):
+        with self.subTest(vego=vego, accel=accel):
+          CI, CC = self._ci(vego)
+          CC.actuators.accel = accel
+          das3, _ = self._run(CI, CC, 400)
+          got = self._torque(das3[-1])
+          want = min(torque_base(vego, True) + torque_gain(vego, True) * min(accel, p.ACCEL_MAX), p.MAX_TORQUE_CMD_RAM_DT)
+          self.assertAlmostEqual(got, want, delta=0.25)
+          self.assertLessEqual(got, 500.0)  # DT panda cap, raw 4000
+
+  @staticmethod
+  def _decel(dat):
+    return (((dat[2] & 0x0F) << 8) | dat[3]) * 0.004885 - 16.0
+
+  def test_dt_stop_hold_matches_stock(self):
+    # The 1500 DASM holds a stop at -2.0 m/s^2 with DECEL_REQ 1 and GR_MAX_REQ 0 (route 00000d5f).
+    p = CarControllerParams
+    self.assertEqual(p.STOP_HOLD_DECEL_RAM_DT, -2.0)
+    self.assertEqual(p.STOP_HOLD_DECEL, -1.2)  # Ram HD unchanged
+    CI, CC = self._ci(0.0)
+    CI.CS.out.standstill = True
+    CC.actuators.longControlState = LongCtrlState.stopping
+    CC.actuators.accel = -0.5
+    das3, _ = self._run(CI, CC, 600)
+    decels = [self._decel(d) for d in das3]
+    self.assertAlmostEqual(decels[-1], -2.0, delta=0.005)
+    # Ramped in at STOP_HOLD_JERK, never easing off.
+    self.assertTrue(all(b <= a + 0.005 for a, b in zip(decels, decels[1:], strict=False)))
+    self.assertTrue(all(abs(b - a) <= p.STOP_HOLD_JERK * 0.02 + 0.01 for a, b in zip(decels, decels[1:], strict=False)))
+    self.assertTrue(all((d[4] >> 4) & 7 == 1 for d in das3))
+    self.assertTrue(all(d[4] & 0x0F == 0 for d in das3))
+
+  def test_dt_never_sends_gear_limit(self):
+    for vego in (0.0, 5.0, 15.0):
+      for accel in (-1.0, -2.0, -3.5):
+        with self.subTest(vego=vego, accel=accel):
+          CI, CC = self._ci(vego)
+          CC.actuators.accel = accel
+          das3, _ = self._run(CI, CC, 50)
+          self.assertTrue(any((d[4] >> 4) & 7 == 1 for d in das3))
+          self.assertTrue(all(d[4] & 0x0F == 0 for d in das3))
+
+  def test_dt_planner_accel_cap(self):
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=True)
+    self.assertEqual(CarInterface.get_pid_accel_limits(CP, CP_SP, 10.0, 20.0)[1], CarControllerParams.ACCEL_MAX_RAM_DT)
+    CP, CP_SP = _params(CAR.RAM_HD_5TH_GEN, alpha_long=True)
+    self.assertNotEqual(CarInterface.get_pid_accel_limits(CP, CP_SP, 10.0, 20.0)[1], CarControllerParams.ACCEL_MAX_RAM_DT)
+
+  def test_dt_gas_override_torque(self):
+    CI, CC = self._ci(15.0)
+    CI.CS.out.gasPressed = True
+    CC.longActive = False
+    CC.actuators.accel = 1.0
+    das3, _ = self._run(CI, CC, 4)
+    # Same override frame as the HD (see the OPEN note in values.py).
+    self.assertEqual(self._torque(das3[-1]), CarControllerParams.GAS_OVERRIDE_TORQUE)
+    self.assertEqual(das3[-1][0] & 0x80, 0)  # ENGINE_TORQUE_REQUEST_MAX off
+
+  def test_dt_brake_torque(self):
+    CI, CC = self._ci(15.0)
+    CC.actuators.accel = -2.0
+    das3, _ = self._run(CI, CC, 50)
+    self.assertEqual(self._torque(das3[-1]), CarControllerParams.BRAKE_TORQUE_RAM_DT)
+    decel_raw = ((das3[-1][2] & 0x0F) << 8) | das3[-1][3]
+    self.assertNotEqual(decel_raw, 4093)
+
+  def test_dt_never_sends_das5_nor_das4_without_a_dasm_frame(self):
+    CI, CC = self._ci(15.0)
+    CC.actuators.accel = 0.3
+    _, addrs = self._run(CI, CC, 100)
+    self.assertIn(0x99, addrs)
+    self.assertNotIn(0xE8, addrs)
+    self.assertNotIn(0xA3, addrs)
+
+
+class TestChryslerRamDTStockAeb(unittest.TestCase):
+  """Ram 1500 openpilot long: the DASM's emergency brake request arrives in its own DAS_3 (route 00000d62).
+  openpilot reports it as stockAeb and sends no DAS_3 of its own while it lasts; the panda forwards the DASM's."""
+
+  def _feed(self, CI, packer, n=3, **values):
+    for _ in range(n):
+      self.ctr = (getattr(self, "ctr", -1) + 1) & 0xF
+      frame = {"ACC_AVAILABLE": 1, "ACC_ACTIVE": 1, "ACC_DECEL": 3.9943, "ACC_DECEL_REQ": 0, "COUNTER": self.ctr}
+      frame.update(values)
+      CS, _ = CI.update([(0, [packer.make_can_msg("DAS_3", 2, frame)])])
+    return CS
+
+  def _das3_sent(self, CI, n=4):
+    CC = structs.CarControl()
+    CC.enabled = True
+    CC.longActive = True
+    CC.actuators.longControlState = LongCtrlState.pid
+    CC.actuators.accel = -1.0
+    sent = 0
+    for _ in range(n):
+      _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+      sent += sum(addr == 0x99 for addr, _dat, _bus in sends)
+    return sent
+
+  def test_stock_aeb_reported_and_das3_withheld(self):
+    packer = CANPacker(DBC[CAR.RAM_1500_5TH_GEN][Bus.pt])
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=True)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    self.assertFalse(self._feed(CI, packer).stockAeb)
+    self.assertGreater(self._das3_sent(CI), 0)
+    for aeb in (dict(ACC_ACTIVE=0, ACC_DECEL=-12.0, ACC_DECEL_REQ=4), dict(ACC_ACTIVE=0, ACC_DECEL=-9.0, ACC_DECEL_REQ=3),
+                dict(ACC_DECEL=-6.0, ACC_DECEL_REQ=1), dict(COLLISION_BRK_PREP=1)):
+      with self.subTest(aeb=aeb):
+        self.assertTrue(self._feed(CI, packer, **aeb).stockAeb)
+        self.assertEqual(self._das3_sent(CI), 0)
+        self.assertIsNone(CI.CC.torque_last)
+        self.assertFalse(self._feed(CI, packer).stockAeb)
+        self.assertGreater(self._das3_sent(CI), 0)
+
+  def test_stock_aeb_presses_cancel_once(self):
+    # First emergency frame raises one Cancel press (and its release on the next frame): openpilot's
+    # gas/brake disengages, MADS keeps steering. Nothing more until the next event.
+    packer = CANPacker(DBC[CAR.RAM_1500_5TH_GEN][Bus.pt])
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=True)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+
+    def cancels(CS):
+      return [b.pressed for b in CS.buttonEvents if b.type == structs.CarState.ButtonEvent.Type.cancel]
+
+    self.assertEqual(cancels(self._feed(CI, packer, n=1)), [])
+    aeb = dict(ACC_ACTIVE=0, ACC_DECEL=-12.0, ACC_DECEL_REQ=4)
+    self.assertEqual(cancels(self._feed(CI, packer, n=1, **aeb)), [True])
+    self.assertEqual(cancels(self._feed(CI, packer, n=1, **aeb)), [False])
+    for _ in range(5):
+      self.assertEqual(cancels(self._feed(CI, packer, n=1, **aeb)), [])
+    self.assertEqual(cancels(self._feed(CI, packer, n=1)), [])
+    # A second event raises a second press.
+    self.assertEqual(cancels(self._feed(CI, packer, n=1, **aeb)), [True])
+
+    # No cancel from the DASM's DAS_3 without openpilot long.
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=False)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    self.assertEqual(cancels(self._feed(CI, packer, n=2, **aeb)), [])
+
+  def test_stock_acc_braking_is_not_aeb(self):
+    packer = CANPacker(DBC[CAR.RAM_1500_5TH_GEN][Bus.pt])
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=True)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    for decel in (-2.75, -3.98, -4.99):
+      with self.subTest(decel=decel):
+        self.assertFalse(self._feed(CI, packer, ACC_DECEL=decel, ACC_DECEL_REQ=1).stockAeb)
+
+  def _ci(self, alpha_long=True):
+    packer = CANPacker(DBC[CAR.RAM_1500_5TH_GEN][Bus.pt])
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=alpha_long)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    return CI, packer
+
+  def _sent_das3(self, CI, n=4):
+    CC = structs.CarControl()
+    CC.enabled = True
+    CC.longActive = True
+    CC.actuators.longControlState = LongCtrlState.pid
+    CC.actuators.accel = -1.0
+    out = []
+    for _ in range(n):
+      _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+      out += [dat for addr, dat, _bus in sends if addr == 0x99]
+    return out
+
+  def test_latched_through_hold_until_request_off(self):
+    # Same latch as the panda: a milder hold after the emergency keeps stockAeb (and ours withheld).
+    CI, packer = self._ci()
+    self._feed(CI, packer, ACC_ACTIVE=0, ACC_DECEL=-9.0, ACC_DECEL_REQ=3)
+    for hold in (dict(ACC_DECEL=-2.0, ACC_DECEL_REQ=1), dict(ACC_DECEL=-1.0, ACC_DECEL_REQ=0)):
+      with self.subTest(hold=hold):
+        self.assertTrue(self._feed(CI, packer, ACC_ACTIVE=0, **hold).stockAeb)
+        self.assertEqual(self._sent_das3(CI), [])
+    self.assertFalse(self._feed(CI, packer, ACC_ACTIVE=0).stockAeb)
+    self.assertNotEqual(self._sent_das3(CI), [])
+
+  def test_short_emergency_inside_one_update(self):
+    # One emergency frame and one normal frame arrive in the same update: the Cancel still fires (the panda
+    # has already cleared controls_allowed), and the latch ends with the request-off frame, as in the panda.
+    CI, packer = self._ci()
+    self._feed(CI, packer, n=2)
+    aeb = packer.make_can_msg("DAS_3", 2, {"ACC_AVAILABLE": 1, "ACC_DECEL": -12.0, "ACC_DECEL_REQ": 4, "COUNTER": 5})
+    off = packer.make_can_msg("DAS_3", 2, {"ACC_AVAILABLE": 1, "ACC_DECEL": 3.9943, "ACC_DECEL_REQ": 0, "COUNTER": 6})
+    CS, _ = CI.update([(0, [aeb]), (10_000_000, [off])])
+    self.assertEqual([b.pressed for b in CS.buttonEvents if b.type == structs.CarState.ButtonEvent.Type.cancel], [True])
+    self.assertFalse(CS.stockAeb)
+
+  def test_handback_continues_dasm_counter(self):
+    CI, packer = self._ci()
+    self._feed(CI, packer, n=3)
+    self._sent_das3(CI)
+    self._feed(CI, packer, n=4, ACC_ACTIVE=0, ACC_DECEL=-9.0, ACC_DECEL_REQ=3)
+    self.assertEqual(self._sent_das3(CI), [])
+    self._feed(CI, packer, n=1)
+    last = self.ctr
+    sent = self._sent_das3(CI, n=6)
+    counters = [(d[6] >> 4) & 0xF for d in sent]
+    self.assertEqual(counters, [(last + 1 + i) % 16 for i in range(len(counters))])
+
+  def test_counter_continues_after_openpilot_stall(self):
+    # If openpilot stalls for more than 4 DAS_3 periods, the panda has handed DAS_3 back to the DASM (after 5).
+    # openpilot's first frame afterwards continues from the DASM's counter, as after an emergency hand-over.
+    CI, packer = self._ci()
+    CC = structs.CarControl()
+    CC.actuators.longControlState = LongCtrlState.pid
+
+    def send(t_ns):
+      _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), t_ns)
+      return [(d[6] >> 4) & 0xF for addr, d, _bus in sends if addr == 0x99]
+
+    t = 0
+    own = []
+    for _ in range(8):  # normal 10 ms steps: openpilot's own counter sequence, whatever the DASM's is
+      self._feed(CI, packer, n=1)
+      t += 10_000_000
+      own += send(t)
+    self.assertEqual(own, [(own[0] + i) % 16 for i in range(len(own))])
+    self._feed(CI, packer, n=7)  # 140 ms without openpilot: the DASM's frames reach the truck
+    t += 140_000_000
+    after = []
+    for _ in range(6):
+      after += send(t)
+      t += 10_000_000
+    self.assertEqual(after, [(self.ctr + 1 + i) % 16 for i in range(len(after))])
+
+  def test_mirror_counter_switch(self):
+    from unittest import mock
+    CI, packer = self._ci()
+    with mock.patch("opendbc.car.chrysler.carcontroller.RAM_DT_DAS3_MIRROR_COUNTER", True):
+      for _ in range(5):
+        self._feed(CI, packer, n=1)
+        for d in self._sent_das3(CI, n=2):
+          self.assertEqual((d[6] >> 4) & 0xF, self.ctr)
+
+  def test_brake_prefill_copied_not_aeb(self):
+    CI, packer = self._ci()
+    CS = self._feed(CI, packer, ACC_DECEL=-2.5, ACC_DECEL_REQ=1, ACC_BRK_PREP=1)
+    self.assertFalse(CS.stockAeb)
+    sent = self._sent_das3(CI)
+    self.assertTrue(sent and all((d[6] >> 1) & 1 for d in sent))
+    self.assertTrue(all(d[6] & 1 == 0 for d in sent))  # collision prep never ours
+    self._feed(CI, packer, ACC_DECEL=-2.5, ACC_DECEL_REQ=1)
+    self.assertTrue(all(((d[6] >> 1) & 1) == 0 for d in self._sent_das3(CI)))
+
+  def test_stock_long_never_reports(self):
+    # Factory ACC in charge (no openpilot long): the DASM's DAS_3 goes to the truck untouched anyway.
+    packer = CANPacker(DBC[CAR.RAM_1500_5TH_GEN][Bus.pt])
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=False)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    self.assertFalse(self._feed(CI, packer, ACC_ACTIVE=0, ACC_DECEL=-12.0, ACC_DECEL_REQ=4).stockAeb)
+
+
+# DASM DAS_4 frames from the owner's drives (bus 2): ACC off, ready at each follow setting, engaged with a lead.
+DAS4_REAL = [bytes.fromhex(h) for h in ("00000020000100fe", "00000020300200fe", "00281920300300fe", "003a2420300400fe",
+                                         "00271820300500fe", "00251760400c0005", "00201460400d000a", "00321f20400a00fe",
+                                         "06271860400f000e", "0b271820400b00fe", "08201460300c0006")]
+
+
+class TestChryslerRamDTDas4Copy(unittest.TestCase):
+  """Ram 1500 long: openpilot sends one copy of every DASM DAS_4 frame. Not engaged it is the DASM's frame bit for
+  bit; engaged it shows ACC engaged with openpilot's set speed and lead, keeping every other bit (FCW fields)."""
+
+  def setUp(self):
+    self.packer = CANPacker(DBC[CAR.RAM_1500_5TH_GEN][Bus.pt])
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=True)
+    self.CI = CarInterface(CP, CP_SP)
+    self.CI.update([])
+
+  def _copies(self, frames, enabled=False, lead_m=None, set_speed=26.8224):
+    CS, _ = self.CI.update([(0, [(0xE8, bytes(f), 2) for f in frames])])
+    CC = structs.CarControl()
+    CC.enabled = CC.longActive = enabled
+    CC.actuators.longControlState = LongCtrlState.pid
+    CC.hudControl.setSpeed = set_speed
+    CC_SP = structs.CarControlSP()
+    if lead_m is not None:
+      CC_SP.leadOne.status = True
+      CC_SP.leadOne.dRel = lead_m
+    _, sends = self.CI.apply(CC.as_reader(), CC_SP, 0)
+    return [bytes(d) for a, d, b in sends if a == 0xE8 and b == 0]
+
+  def test_signals_cover_every_bit(self):
+    parser = CANParser("chrysler_ram_dt_generated", [("DAS_4", 17)], 2)
+    self.assertEqual(set(parser.vl["DAS_4"]), set(chryslercan.DAS_4_SIGNALS))
+    for dat in DAS4_REAL:
+      for byte in range(8):
+        for bit in range(8):
+          d = bytearray(dat)
+          d[byte] ^= 1 << bit
+          with self.subTest(dat=dat.hex(), byte=byte, bit=bit):
+            self.assertEqual(self._copies([d]), [bytes(d)])
+
+  def test_not_engaged_copy_is_the_dasm_frame(self):
+    for lead_m in (None, 20.0):
+      self.assertEqual(self._copies(DAS4_REAL, lead_m=lead_m), DAS4_REAL)
+
+  def test_one_copy_per_dasm_frame(self):
+    self.assertEqual(self._copies([]), [])
+    self.assertEqual(len(self._copies(DAS4_REAL[1:4], enabled=True)), 3)
+
+  def test_engaged_copy(self):
+    for dat in DAS4_REAL[1:5]:  # ready, settings 0-3
+      setting = (dat[5] & 0xF) - 2
+      for lead_m in (None, 4.6, 24.6, 300.0):
+        with self.subTest(dat=dat.hex(), lead_m=lead_m):
+          (ours,) = self._copies([dat], enabled=True, lead_m=lead_m, set_speed=26.8224)  # 60 mph
+          self.assertEqual((ours[1], ours[2]), (97, 60))
+          self.assertEqual(ours[4] >> 4 & 7, 4)
+          if lead_m is None:
+            self.assertEqual((ours[3] >> 6 & 1, ours[5] & 0xF, ours[7]), (0, 8 + setting, 0xFE))
+          else:
+            self.assertEqual((ours[3] >> 6 & 1, ours[5] & 0xF, ours[7]), (1, 12 + setting, min(round(lead_m), 250)))
+          # everything else is the DASM's
+          for i, mask in ((0, 0xFF), (3, 0xBF), (4, 0x8F), (5, 0xF0), (6, 0xFF)):
+            self.assertEqual(ours[i] & mask, dat[i] & mask, i)
+
+  def test_acc_off_never_shown_engaged(self):
+    off = DAS4_REAL[0]
+    self.assertEqual(self._copies([off], enabled=True, lead_m=20.0), [off])
+
+  def test_dasm_engaged_frame_passed_on_unchanged(self):
+    engaged = [d for d in DAS4_REAL if d[4] >> 4 & 7 == 4]
+    self.assertEqual(self._copies(engaged, enabled=True, lead_m=20.0), engaged)
+
+  def test_copies_pass_the_panda_rules(self):
+    from opendbc.safety.tests.libsafety import libsafety_py
+    safety = libsafety_py.libsafety
+    safety.set_current_safety_param_sp(0)
+    self.assertEqual(0, safety.set_safety_hooks(structs.CarParams.SafetyModel.chrysler,
+                                                ChryslerSafetyFlags.RAM_DT | ChryslerSafetyFlags.LONG))
+    safety.init_tests()
+    for engaged in (False, True):
+      safety.set_controls_allowed(engaged)
+      for dat in DAS4_REAL:
+        for lead_m in (None, 3.0, 24.6, 90.0):
+          for set_speed in (0.0, 8.9, 26.8224, 40.0, 255.0):
+            with self.subTest(engaged=engaged, dat=dat.hex(), lead_m=lead_m, set_speed=set_speed):
+              self.assertTrue(safety.safety_rx_hook(libsafety_py.make_CANPacket(0xE8, 2, dat)))
+              (ours,) = self._copies([dat], enabled=engaged, lead_m=lead_m, set_speed=set_speed)
+              self.assertTrue(safety.safety_tx_hook(libsafety_py.make_CANPacket(0xE8, 0, ours)))
+
+
+class TestChryslerRamDTStandstillBits(unittest.TestCase):
+  """Ram 1500, RAM_DT_STANDSTILL_BITS (on; route 00000d67 showed the ESP drops the hold without it): DAS_3 ACC_STANDSTILL / ACC_GO as the DASM sends them at a
+  stop (route 00000d5f): STANDSTILL from about 1.4 km/h while braking and through the hold, then GO for 20 frames
+  with the brake released. Every frame also passes the panda rules."""
+
+  def _run(self, enabled_flag):
+    from unittest import mock
+    from opendbc.car.chrysler import carcontroller
+    from opendbc.safety.tests.libsafety import libsafety_py
+    safety = libsafety_py.libsafety
+    safety.set_current_safety_param_sp(0)
+    self.assertEqual(0, safety.set_safety_hooks(structs.CarParams.SafetyModel.chrysler,
+                                                ChryslerSafetyFlags.RAM_DT | ChryslerSafetyFlags.LONG))
+    safety.init_tests()
+    safety.set_controls_allowed(True)
+    CP, CP_SP = _params(CAR.RAM_1500_5TH_GEN, alpha_long=True)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    CC = structs.CarControl()
+    CC.enabled = CC.longActive = True
+    trace = []
+    # brake to a stop, hold 3 s, drive off
+    phases = ([(v, LongCtrlState.stopping, -0.6) for v in (1.0, 0.6, 0.4, 0.3, 0.2, 0.1, 0.05) for _ in range(20)] +
+              [(0.0, LongCtrlState.stopping, -0.6)] * 300 + [(0.0, LongCtrlState.pid, 0.8)] * 60 +
+              [(0.5, LongCtrlState.pid, 0.8)] * 60)
+    with mock.patch.object(carcontroller, "RAM_DT_STANDSTILL_BITS", enabled_flag):
+      for v, state, accel in phases:
+        CI.CS.out.vEgo = v
+        CC.actuators.longControlState = state
+        CC.actuators.accel = accel
+        _, sends = CI.apply(CC.as_reader(), structs.CarControlSP(), 0)
+        for addr, dat, bus in sends:
+          if addr == 0x99:
+            self.assertTrue(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), dat.hex())
+            trace.append((v, dat[0] >> 5 & 1, dat[0] >> 6 & 1, dat[4] >> 4 & 7))
+    return trace
+
+  def test_on_by_default_and_off_sends_none(self):
+    from opendbc.car.chrysler.values import RAM_DT_STANDSTILL_BITS
+    self.assertTrue(RAM_DT_STANDSTILL_BITS)
+    self.assertFalse(any(ss or go for _, ss, go, _ in self._run(False)))
+
+  def test_long_hold_keeps_standstill_and_brake(self):
+    # route 00000d67: the ESP let go ~4 s into a hold without ACC_STANDSTILL. With it, every hold frame (here 3 s at
+    # 0 m/s) carries STANDSTILL and the brake request, until drive-off.
+    trace = self._run(True)
+    hold = [f for f in trace if f[0] == 0.0 and not f[2]]
+    stopped = [f for f in hold if f[3] == 1]
+    self.assertGreaterEqual(len(stopped), 140)  # DAS_3 is 50 Hz: 3 s of hold is ~150 frames
+    self.assertTrue(all(f[1] == 1 for f in stopped))
+
+  def test_stop_hold_go(self):
+    trace = self._run(True)
+    ss = [i for i, f in enumerate(trace) if f[1]]
+    go = [i for i, f in enumerate(trace) if f[2]]
+    self.assertTrue(ss and go)
+    # STANDSTILL only with the brake requested and below 0.38 m/s, once set it stays through the hold
+    self.assertTrue(all(trace[i][3] == 1 for i in ss))
+    self.assertLess(trace[ss[0]][0], CarControllerParams.STANDSTILL_SPEED_RAM_DT)
+    self.assertEqual(ss, list(range(ss[0], ss[-1] + 1)))
+    # GO: right after the last STANDSTILL frame, 20 frames, brake released, never with STANDSTILL
+    self.assertEqual(go, list(range(ss[-1] + 1, ss[-1] + 1 + CarControllerParams.GO_FRAMES_RAM_DT)))
+    self.assertTrue(all(trace[i][3] == 0 and trace[i][1] == 0 for i in go))

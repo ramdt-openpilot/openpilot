@@ -5,7 +5,8 @@ import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.chrysler import chryslercan
-from opendbc.car.chrysler.values import RAM_DT, RAM_HD, RAM_CARS, CUSW_CARS, CarControllerParams, ChryslerFlags
+from opendbc.car.chrysler.values import (RAM_DT, RAM_DT_DAS3_MIRROR_COUNTER, RAM_DT_SEND_DAS4, RAM_DT_STANDSTILL_BITS, RAM_HD, RAM_CARS,
+                                          CUSW_CARS, CarControllerParams, ChryslerFlags)
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_meas_steer_torque_limits
 from opendbc.sunnypilot.car.chrysler.carcontroller_ext import CarControllerExt
@@ -23,21 +24,28 @@ DAS_3_DT = 2 * DT_CTRL  # DAS_3 is sent every other control frame (50 Hz)
 LAT_SAT_MIN_SPEED = 10.0  # m/s, latcontrol sat_check_min_speed
 
 
-def torque_base(v_ego):
-  """Zero-accel hold torque (Nm) at this speed."""
+def torque_base(v_ego, ram_dt=False):
+  """Zero-accel hold torque (Nm) at this speed. ram_dt selects the Ram 1500 map."""
   p = CarControllerParams
-  return float(np.interp(v_ego, p.TORQUE_MAP_BP, p.TORQUE_BASE))
+  return float(np.interp(v_ego, p.TORQUE_MAP_BP, p.TORQUE_BASE_RAM_DT if ram_dt else p.TORQUE_BASE))
 
 
-def torque_gain(v_ego):
-  """Torque per m/s^2 of requested accel (Nm) at this speed."""
+def torque_gain(v_ego, ram_dt=False):
+  """Torque per m/s^2 of requested accel (Nm) at this speed. ram_dt selects the Ram 1500 map."""
   p = CarControllerParams
-  return float(np.interp(v_ego, p.TORQUE_MAP_BP, p.TORQUE_GAIN))
+  return float(np.interp(v_ego, p.TORQUE_MAP_BP, p.TORQUE_GAIN_RAM_DT if ram_dt else p.TORQUE_GAIN))
 
 
 class CarController(CarControllerBase, MadsCarController, CarControllerExt, IntelligentCruiseButtonManagementInterface):
   def __init__(self, dbc_names, CP, CP_SP):
     CarControllerBase.__init__(self, dbc_names, CP, CP_SP)
+    self.ram_dt = CP.carFingerprint in RAM_DT
+    # Ram 1500: DAS_3 was not sent last frame because the DASM's emergency DAS_3 was being forwarded.
+    self.das3_withheld = False
+    # Ram 1500: time of the last DAS_3 we sent. After a gap (openpilot stalled), the panda has handed DAS_3 back to
+    # the DASM, so the next frame continues from the DASM's counter, as after an emergency hand-over.
+    self.das3_sent_nanos = None
+    self.now_nanos = 0
     MadsCarController.__init__(self)
     CarControllerExt.__init__(self, CP, CP_SP)
     IntelligentCruiseButtonManagementInterface.__init__(self, CP, CP_SP)
@@ -62,6 +70,9 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.decel_ramp = None
     # True while holding a stop: the friction brake stays on at STOP_HOLD_DECEL until driving off.
     self.stop_hold = False
+    # Ram 1500 standstill bits (RAM_DT_STANDSTILL_BITS): ACC_STANDSTILL on the last DAS_3, ACC_GO frames left.
+    self.standstill_sent = False
+    self.go_frames = 0
     # Ram HD drag-state torque window (see DRAG_* in values.py). True while the coast request is pinned
     # at COAST_TORQUE_FLOOR; drag_frame is the controller frame it was entered on (for the minimum dwell).
     self.drag = False
@@ -89,13 +100,16 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.lead_lost_frames = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
+    self.now_nanos = now_nanos
     MadsCarController.update_mads(self, CC, CC_SP, CS)
+    # Ram 1500 long: tell the car state which follow bars openpilot is using (personality sync, carstate.py).
+    CS.op_distance_bars = CC.hudControl.leadDistanceBars
     can_sends = []
 
     lkas_active = CC.latActive and self.lkas_control_bit_prev
 
     # cruise buttons
-    if self.CP.openpilotLongitudinalControl and self.CP.carFingerprint in RAM_HD:
+    if self.CP.openpilotLongitudinalControl and self.CP.carFingerprint in RAM_CARS:
       # The panda does not forward the wheel buttons to the stock ACC module (DASM, bus 2) in this mode.
       # Re-send every real frame with SET cleared, so Set+/Set-/Resume cannot engage stock ACC. Cancel,
       # on/off and distance pass. Stock ACC that is still active (for example left over from before
@@ -210,6 +224,29 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     ready = CC.latActive or CC.enabled or self.mads.paused or CS.out.cruiseState.available
     return chryslercan.ram_hd_lkas_hud_state(lkas_active, ready, drift_left, drift_right)
 
+  def _standstill_bits(self, commanding, braking, v_ego):
+    """Ram 1500, RAM_DT_STANDSTILL_BITS: DAS_3 (ACC_STANDSTILL, ACC_GO) for this frame, as the DASM sends them.
+    STANDSTILL while braking to or holding a stop below STANDSTILL_SPEED_RAM_DT; when the brake releases from it,
+    GO for GO_FRAMES_RAM_DT frames (dropped if the brake comes back or openpilot stops commanding)."""
+    if not (self.ram_dt and RAM_DT_STANDSTILL_BITS) or not commanding:
+      self.standstill_sent = False
+      self.go_frames = 0
+      return False, False
+    p = CarControllerParams
+    standstill = braking and (self.stop_hold or self.standstill_sent or v_ego < p.STANDSTILL_SPEED_RAM_DT)
+    if braking:
+      self.go_frames = 0
+    elif self.standstill_sent:
+      self.go_frames = p.GO_FRAMES_RAM_DT
+    go = self.go_frames > 0
+    self.go_frames = max(self.go_frames - 1, 0)
+    self.standstill_sent = standstill
+    return standstill, go
+
+  def _das3_gap(self):
+    """Ram 1500: more than 4 DAS_3 periods since our last DAS_3. The panda hands DAS_3 back to the DASM after 5."""
+    return self.das3_sent_nanos is not None and self.now_nanos - self.das3_sent_nanos > 4 * DAS_3_DT * 1e9
+
   def _limit_torque_rise(self, target, v_ego):
     """Limit how fast the DAS_3 torque request rises, per DAS_3 frame. Decreases pass through.
 
@@ -223,18 +260,18 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     """
     p = CarControllerParams
     if self.torque_last is None:
-      torque = min(target, torque_base(v_ego))
+      torque = min(target, torque_base(v_ego, self.ram_dt))
     elif self.drag_exit_ramp:
       # Just left the drag state through the window: rise from where _drag_window_torque seeded torque_last
       # (DRAG_WINDOW_FLOOR) at the same rate, instead of jumping to the hold torque. Back to the normal rule
       # once the request is reached or the ramp passes the hold torque (where both rules agree).
       torque = min(target, self.torque_last + p.TORQUE_RISE_RATE * DAS_3_DT)
-      if torque >= target or torque >= torque_base(v_ego):
+      if torque >= target or torque >= torque_base(v_ego, self.ram_dt):
         self.drag_exit_ramp = False
     else:
       # The limit only applies above the hold torque: coming back from the coast floor (or a lower
       # request) jumps to base(vEgo) and rises 5 Nm per frame above that.
-      torque = min(target, max(self.torque_last, torque_base(v_ego)) + p.TORQUE_RISE_RATE * DAS_3_DT)
+      torque = min(target, max(self.torque_last, torque_base(v_ego, self.ram_dt)) + p.TORQUE_RISE_RATE * DAS_3_DT)
     self.torque_last = torque
     return torque
 
@@ -440,7 +477,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       if self.stop_hold:
         # Firm hold, ramped in slowly from the decel being applied (never positive).
         prev = self.accel if self.brake_mode else min(accel, p.STOPPING_BRAKE_ACCEL)
-        accel = max(p.STOP_HOLD_DECEL, min(prev, p.STOPPING_BRAKE_ACCEL) - p.STOP_HOLD_JERK * DT_CTRL)
+        hold_decel = p.STOP_HOLD_DECEL_RAM_DT if self.ram_dt else p.STOP_HOLD_DECEL
+        accel = max(hold_decel, min(prev, p.STOPPING_BRAKE_ACCEL) - p.STOP_HOLD_JERK * DT_CTRL)
         braking = True
       elif self.gov:
         braking, accel = self._gov_step(accel, v_ego)
@@ -462,7 +500,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       fuel_shutoff = True
       if braking:
         # Stock keeps about -80 Nm of engine request while ACC_DECEL is active.
-        torque = p.BRAKE_TORQUE
+        torque = p.BRAKE_TORQUE_RAM_DT if self.ram_dt else p.BRAKE_TORQUE
         # Inside the hysteresis band the request can be above 0, which the safety rejects as ACC_DECEL.
         decel = min(self.accel, 0.0)
         # Ram HD no-lead overspeed: ramp ACC_DECEL from the measured decel (see NO_LEAD_BRAKE_JERK).
@@ -477,14 +515,15 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
           decel = self.decel_ramp
         else:
           self.decel_ramp = None
-        gr_max = 4 if self.accel <= p.HARD_BRAKE_DECEL else 0
+        # Ram 1500: the DASM never sets GR_MAX_REQ (0 in ~20,000 braking frames, stops to -3.97 m/s^2 included).
+        gr_max = 4 if (self.accel <= p.HARD_BRAKE_DECEL and not self.ram_dt) else 0
         # Leaving brake mode ramps up from the hold torque at this speed, not from BRAKE_TORQUE.
-        self.torque_last = torque_base(CS.out.vEgo)
+        self.torque_last = torque_base(CS.out.vEgo, self.ram_dt)
         self.drag = False
         self.drag_exit_ramp = False
       else:
         self.decel_ramp = None
-        torque = torque_base(CS.out.vEgo) + torque_gain(CS.out.vEgo) * accel
+        torque = torque_base(CS.out.vEgo, self.ram_dt) + torque_gain(CS.out.vEgo, self.ram_dt) * accel
         if self.CP.carFingerprint in RAM_HD and v_ego >= p.DRAG_MIN_SPEED:
           # irrelevantLead is the far-cruise gate. False keeps today's leadVisible drag behavior.
           lead_for_drag = CC.hudControl.leadVisible and not CC_SP.irrelevantLead
@@ -494,21 +533,52 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
           self.drag = False
           self.drag_exit_ramp = False
         # Coast zone: no friction brake, the request just falls toward the coast floor.
-        torque = min(max(torque, p.COAST_TORQUE_FLOOR), p.MAX_TORQUE_CMD)
+        torque = min(max(torque, p.COAST_TORQUE_FLOOR), p.MAX_TORQUE_CMD_RAM_DT if self.ram_dt else p.MAX_TORQUE_CMD)
         decel = p.INACTIVE_DECEL
         gr_max = 0
         ramp = True
 
     sends = []
+    # Ram 1500: while the DASM's DAS_3 carries an emergency request, the panda forwards it and blocks ours.
+    # Send nothing that competes with it, and ramp from scratch afterwards.
+    stock_aeb = self.ram_dt and CS.out.stockAeb
+    if stock_aeb:
+      self.torque_last = None
+    if self.frame % 2 == 0 and stock_aeb:
+      self.das3_withheld = True
     # DAS_3 and DAS_5 are 50 Hz on this truck. DAS_3's counter is the real one.
-    if self.frame % 2 == 0:
+    if self.frame % 2 == 0 and not stock_aeb:
       if ramp:
         torque = self._limit_torque_rise(torque, CS.out.vEgo)
+      # Ram 1500 counter: after an emergency hand-over, continue from the DASM's last counter so the truck sees no
+      # jump when openpilot takes DAS_3 back. RAM_DT_DAS3_MIRROR_COUNTER (off by default, for the supervised test)
+      # copies the DASM's latest counter into every frame, which also removes the jump when the DASM takes over.
+      counter = None
+      if self.ram_dt and RAM_DT_DAS3_MIRROR_COUNTER:
+        counter = CS.das3_stock_counter
+      elif self.ram_dt and (self.das3_withheld or self._das3_gap()):
+        counter = (CS.das3_stock_counter + 1) % 16
+      self.das3_withheld = False
+      self.das3_sent_nanos = self.now_nanos
+      brk_prep = self.ram_dt and CS.stock_brk_prep
+      standstill, go = self._standstill_bits(active and not gas_override, braking, CS.out.vEgo)
       sends.append(chryslercan.create_das_3(self.packer, active, torque, decel, braking,
-                                            torque_max, fuel_shutoff, gr_max, CS.stock_acc_available))
-      sends.append(chryslercan.create_das_5(self.packer, CS.out.vEgo))
+                                            torque_max, fuel_shutoff, gr_max, CS.stock_acc_available,
+                                            counter=counter, brk_prep=brk_prep, standstill=standstill, go=go))
+      # Ram 1500: DAS_5 is not sent. The DASM's own DAS_5 (FCW state and distance, wheel torque) is forwarded
+      # unchanged, so whatever FCW/AEB signalling it carries still reaches the truck (doc 08 section 6d).
+      if not self.ram_dt:
+        sends.append(chryslercan.create_das_5(self.packer, CS.out.vEgo))
+    # Ram 1500: one copy of every DASM DAS_4 frame (~17 Hz), engaged state and set speed ours, the rest the DASM's.
+    if self.ram_dt and RAM_DT_SEND_DAS4:
+      lead_distance = float(CC_SP.leadOne.dRel) if lead_ok else None
+      for dasm in CS.das4_frames:
+        sends.append(chryslercan.create_das_4_copy_ram_dt(self.packer, dasm, CC.enabled, lead_distance,
+                                                          CC.hudControl.setSpeed))
     # DAS_4 was ~17 Hz in the log. 10 Hz is enough for the set-speed display.
-    if self.frame % 10 == 0:
+    # Ram 1500: this built-from-scratch DAS_4 is not used. The DASM's DAS_4 carries FCW_BRAKE_ENABLED=1 and other
+    # bits; a frame built from scratch would tell the truck FCW braking is off (G-R16). The copy above keeps them.
+    if self.frame % 10 == 0 and not self.ram_dt:
       # 2020 HD ACC_STATE: 0 off, 3 available, 4 engaged.
       icon = None
       if self.CP.carFingerprint in RAM_HD:
