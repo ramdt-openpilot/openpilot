@@ -2,7 +2,9 @@
 
 **Untested alpha software.** It has been driven on one Ram 1500 and one 2018 Camry. It may brake late, brake when it shouldn't, or not stop. You are the driver: keep your hands on the wheel, your foot ready, and take over whenever it does something you don't like. Do not use it if you are not prepared to supervise it every second.
 
-Install URL: `installer.comma.ai/ramdt-openpilot/RamCam-alpha` (comma 3X; the device updates itself to AGNOS 20.6 on first boot).
+Install URL: `installer.comma.ai/ramdt-openpilot/RamCam-alpha` (comma 3X or comma four; the device updates itself to AGNOS 20.6 on first boot).
+
+**Devices:** all our driving so far was on a comma 3X. The comma four uses the same driving code and has the settings below on its own menu, but *nobody has tested this build on one yet*. The original comma three isn't supported: this version of the software no longer runs on it.
 
 This is sunnypilot with longitudinal control added for these two cars. It isn't an official sunnypilot release, so report problems here and not to them. Built on [sunnypilot](https://github.com/sunnypilot/sunnypilot) and on the Ram HD longitudinal work by `tdb0021` ([tdb0021/sunnypilot](https://github.com/tdb0021/sunnypilot), branch `ram-hd-chronos`). MIT licensed, like openpilot.
 
@@ -29,7 +31,9 @@ The goal is to get this tested on enough trucks to propose it for official sunny
 
 ## Ram 1500 (DT, 2019-24): longitudinal control
 
-Turn on **Settings → Developer → sunnypilot Longitudinal Control (Alpha)** (enable Developer settings first if the panel is hidden).
+Turn on **Settings → Developer → sunnypilot Longitudinal Control (Alpha)** (enable Developer settings first if the panel is hidden). On a comma four it's **Settings → developer → alpha longitudinal**.
+
+**On a comma four,** the settings listed below under Cruise and Vehicle are in **Settings → driving**, as *stop, no car ahead* and *u-turn steering fix*. They appear once the truck has been recognized. Press and hold one to read what it does.
 
 - **The truck's own emergency braking is passed through by design, but don't count on it.** It has only been checked against one recorded event, never in a real emergency with sunnypilot driving. If it fires, its brake command is meant to go straight through. Longitudinal control then switches off and waits for Resume, while steering stays on. If sunnypilot stops sending commands, control is handed back to the truck.
 - **Dash:** the cluster shows the engaged state, set speed, a lead car and the follow bars.
