@@ -1,6 +1,6 @@
 # sunnypilot longitudinal control testing, Ram 1500 + Camry: public alpha
 
-**Untested alpha software.** Earlier versions have been driven on one Ram 1500 and one 2018 Camry. **This version (Green Goblin) moved to sunnypilot's newest base, 2027.001.000, and has not been road-tested yet.** It may brake late, brake when it shouldn't, or not stop. You are the driver: keep your hands on the wheel, your foot ready, and take over whenever it does something you don't like. Do not use it if you are not prepared to supervise it every second.
+**Untested alpha software.** Earlier versions have been driven on one Ram 1500 and one 2018 Camry. **This version (Green Goblin) moved to sunnypilot's newest base, 2027.001.000. It has been driven on one Ram 1500 so far, and not yet in the Camry.** It may brake late, brake when it shouldn't, or not stop. You are the driver: keep your hands on the wheel, your foot ready, and take over whenever it does something you don't like. Do not use it if you are not prepared to supervise it every second.
 
 Install URL: `installer.comma.ai/ramdt-openpilot/RamCam-alpha` (the device updates its own operating system, AGNOS, on first boot).
 
@@ -27,6 +27,7 @@ The car is picked automatically from its fingerprint. If your Ram 1500 isn't rec
 | Four follow distances, set to match the truck's own cruise | Distance button on the wheel | Driven on one truck |
 | Set speed, car ahead and follow bars on the truck's dash | Automatic | Driven on one truck |
 | Stays stopped at a green light until the car ahead moves | Automatic | New, not road-tested |
+| Brakes for light requests too at low speed behind a car, so it doesn't roll up too close | Automatic | New, not road-tested |
 | Choose what happens after a stop with no car ahead: *Model* or *Wait for Me* | Settings → Cruise → Stop With No Car Ahead | *Model* is the default |
 | Eases off for sharp curves | Automatic, from the base build | Can still cut inside on curves |
 | U-Turn Steering Unavailable Fix, with an on-screen message for when steering comes back | Settings → Vehicle, off by default | Three full-lock turns without the fault |
@@ -48,6 +49,7 @@ Turn on **Settings → Developer → sunnypilot Longitudinal Control (Alpha)** (
 - **Stop With No Car Ahead** (Settings → Cruise): *Model* lets the driving model decide when to go at stop signs and lights; *Wait for Me* waits for you (Resume or gas) after every full stop with no car ahead.
 - **The car ahead is tracked by the camera only.** The Ram's radar keeps its targets inside the windshield module (it never puts them on the bus), so sunnypilot can't use them. Watch closely when coming up on stopped traffic.
 - **Green lights:** stopped behind a car, the truck stays stopped until that car moves, or you press the gas or Resume. *New. On its first road test it let go early after the car ahead had crept up and stopped again; that is fixed here, but the fix is not road-tested yet, so keep your foot ready.*
+- **Rolling up behind a car:** below about 10 mph with a car ahead, the brakes now also come on for light requests. Before, the truck only coasted for those, and could stop about 9 feet behind a car instead of about 20. *New, not road-tested.*
 - **Steering** first comes on when you pass about 33 mph, then works down to about 9 mph and comes back by itself above that.
 - **U-Turn Steering Unavailable Fix (Ram 1500)** (Settings → Vehicle), *off by default*. On some trucks, pushing the wheel hard against full lock at low speed (a tight U-turn) makes the power steering set a fault: "Steering Assist Temporarily Unavailable", until the truck has been off for a while. With the setting on, sunnypilot stops asking for steering at that moment, which prevents the fault. The cost: steering then stays off until you pass about 33 mph. While steering is waiting for that speed the screen shows "Steering Off: Reach 33 mph to Enable", also at the start of a drive and after Reverse. Road-tested on one truck: three full-lock turns in one drive without that fault. Change it while parked; it applies at the next drive. Without the setting, avoid pushing the wheel hard against the end stop.
 - Tested on a 5.7 Hemi eTorque truck. Other engines get the same torque map and may feel different. It isn't tuned above about 55 mph, so it may feel sluggish there, and it can sit or drift below your set speed even with no car ahead. Press the gas if it does.

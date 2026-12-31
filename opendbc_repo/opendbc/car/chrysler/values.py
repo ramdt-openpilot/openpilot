@@ -197,6 +197,19 @@ class CarControllerParams:
   # While rolling below that speed in brake mode, ACC_DECEL is the planner's request but at least this
   # much, so brake pressure never eases to 0 (the log showed ~410 counts at -0.3). Not the -1.2 hold.
   LOW_SPEED_BRAKE_DECEL = -0.3  # m/s^2
+  # Ram 1500, slow behind a lead: also brake for light requests. Between -0.7 and 0 the truck only coasts, and at
+  # 4-8 mph an idling engine does not slow it (asked -0.3 to -0.5, got about -0.1), so it rolled up to 2.7 m behind a
+  # stopped car instead of the planned 6 m. The DASM itself turns the friction brake on at a median -0.13 to -0.2 and
+  # the truck then slows about as asked. Below LIGHT_BRAKE_SPEED_RAM_DT with a lead the brake comes on at
+  # LIGHT_BRAKE_ENTER_RAM_DT and stays on until the request is LIGHT_BRAKE_EXIT_RAM_DT or higher (below
+  # LOW_SPEED_BRAKE_SPEED: STOP_HOLD_RELEASE_ACCEL, as before) or the speed passes LIGHT_BRAKE_EXIT_SPEED_RAM_DT.
+  # A brake that came on this way follows the request as it is, without the LOW_SPEED_BRAKE_DECEL minimum, so it does
+  # not stop the truck short. The panda limits are unchanged.
+  LIGHT_BRAKE_SPEED_RAM_DT = 4.5        # m/s, 10 mph
+  LIGHT_BRAKE_EXIT_SPEED_RAM_DT = 5.4   # m/s, 12 mph
+  LIGHT_BRAKE_ENTER_RAM_DT = -0.25      # m/s^2
+  LIGHT_BRAKE_EXIT_RAM_DT = 0.0         # m/s^2
+  LIGHT_BRAKE_LEAD_LOST_TIME = 0.5      # s; a shorter lead dropout does not release the brake
   # If the truck is rolling faster than this the hold is dropped and the normal brake logic
   # (enter -0.7, exit -0.3) takes over with the planner's request.
   STOP_HOLD_EXIT_SPEED = 1.0  # m/s

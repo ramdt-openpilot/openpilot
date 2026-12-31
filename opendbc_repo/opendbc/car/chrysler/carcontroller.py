@@ -66,6 +66,8 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
     self.torque_last = None
     # True while the friction brake request is on. Entered at BRAKE_ENTER_ACCEL (-0.7), left at BRAKE_EXIT_ACCEL (-0.3).
     self.brake_mode = False
+    # Ram 1500: the brake came on for a light request behind a lead (LIGHT_BRAKE_* in values.py).
+    self.light_brake = False
     # Ram HD no-lead overspeed brake: the ACC_DECEL being ramped toward the request, None when not ramping.
     self.decel_ramp = None
     # True while holding a stop: the friction brake stays on at STOP_HOLD_DECEL until driving off.
@@ -415,6 +417,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       # The ECM follows the pedal, not this number, so there is nothing to ramp from.
       self.torque_last = None
       self.brake_mode = False
+      self.light_brake = False
       self.stop_hold = False
       self._reset_gov()
       self.drag = False
@@ -430,6 +433,7 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       gr_max = 0
       self.torque_last = None
       self.brake_mode = False
+      self.light_brake = False
       self.stop_hold = False
       self._reset_gov()
       self.drag = False
@@ -474,6 +478,12 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
       # it creep (route 15, 12:40:48). Only a drive-off request (accel >= STOP_HOLD_RELEASE_ACCEL)
       # releases it.
       low_speed = v_ego < p.LOW_SPEED_BRAKE_SPEED
+      # Ram 1500, slow behind a lead: brake for light requests too (LIGHT_BRAKE_* in values.py).
+      if self.brake_mode:
+        light_ok = v_ego < p.LIGHT_BRAKE_EXIT_SPEED_RAM_DT and self.lead_lost_frames * DT_CTRL < p.LIGHT_BRAKE_LEAD_LOST_TIME
+      else:
+        light_ok = v_ego < p.LIGHT_BRAKE_SPEED_RAM_DT and lead_ok
+      light_ok = light_ok and self.ram_dt and self.gap_filt is not None
       if self.stop_hold:
         # Firm hold, ramped in slowly from the decel being applied (never positive).
         prev = self.accel if self.brake_mode else min(accel, p.STOPPING_BRAKE_ACCEL)
@@ -486,10 +496,15 @@ class CarController(CarControllerBase, MadsCarController, CarControllerExt, Inte
         accel = min(accel, p.STOPPING_BRAKE_ACCEL)
         braking = True
       elif self.brake_mode:
-        braking = accel < (p.STOP_HOLD_RELEASE_ACCEL if low_speed else p.BRAKE_EXIT_ACCEL)
+        brake_exit = p.LIGHT_BRAKE_EXIT_RAM_DT if light_ok else p.BRAKE_EXIT_ACCEL
+        braking = accel < (p.STOP_HOLD_RELEASE_ACCEL if low_speed else brake_exit)
       else:
-        braking = accel <= p.BRAKE_ENTER_ACCEL
-      if braking and low_speed and not self.stop_hold and not self.gov:
+        braking = accel <= (p.LIGHT_BRAKE_ENTER_RAM_DT if light_ok else p.BRAKE_ENTER_ACCEL)
+        self.light_brake = braking and accel > p.BRAKE_ENTER_ACCEL
+      # Stopping, holding or a request that brakes anyway: the normal rules from here on.
+      if not braking or stopping or self.stop_hold or accel <= p.BRAKE_ENTER_ACCEL:
+        self.light_brake = False
+      if braking and low_speed and not self.stop_hold and not self.gov and not self.light_brake:
         # While rolling, the brake request follows the planner but never eases toward 0: at least
         # LOW_SPEED_BRAKE_DECEL so the pressure does not go to 0 before the stop. No step to the hold.
         accel = min(accel, p.LOW_SPEED_BRAKE_DECEL)

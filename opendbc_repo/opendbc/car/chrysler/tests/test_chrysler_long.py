@@ -2730,6 +2730,129 @@ class TestChryslerRamDTLongitudinal(unittest.TestCase):
     self.assertNotIn(0xA3, addrs)
 
 
+class TestChryslerRamDTLightBrake(unittest.TestCase):
+  """Ram 1500, slow behind a lead: the friction brake also comes on for light requests (LIGHT_BRAKE_* in values.py)."""
+
+  def _ci(self, vego, car=CAR.RAM_1500_5TH_GEN, lead=12.0):
+    CP, CP_SP = _params(car, alpha_long=True)
+    CI = CarInterface(CP, CP_SP)
+    CI.update([])
+    CI.CS.out.vEgo = vego
+    CC = structs.CarControl()
+    CC.enabled = True
+    CC.longActive = True
+    CC.actuators.longControlState = LongCtrlState.pid
+    CC_SP = structs.CarControlSP()
+    self._lead(CC_SP, lead)
+    return CI, CC, CC_SP
+
+  @staticmethod
+  def _lead(CC_SP, dist):
+    CC_SP.leadOne.status = dist is not None
+    CC_SP.leadOne.dRel = dist or 0.0
+
+  @staticmethod
+  def _run(CI, CC, CC_SP, accel, n=10, v=None):
+    """(brake on, ACC_DECEL or None) per DAS_3 frame."""
+    CC.actuators.accel = accel
+    if v is not None:
+      CI.CS.out.vEgo = v
+    out = []
+    for _ in range(n):
+      _, sends = CI.apply(CC.as_reader(), CC_SP, 0)
+      for addr, dat, _bus in sends:
+        if addr == 0x99:
+          on = (dat[4] >> 4) & 7 == 1
+          out.append((on, (((dat[2] & 0x0F) << 8) | dat[3]) * 0.004885 - 16.0 if on else None))
+    return out
+
+  def test_values(self):
+    p = CarControllerParams
+    self.assertGreater(p.LIGHT_BRAKE_ENTER_RAM_DT, p.BRAKE_ENTER_ACCEL)
+    self.assertGreaterEqual(p.LIGHT_BRAKE_EXIT_RAM_DT - p.LIGHT_BRAKE_ENTER_RAM_DT, 0.2)
+    self.assertLessEqual(p.LIGHT_BRAKE_EXIT_RAM_DT, 0.0)
+    self.assertGreater(p.LIGHT_BRAKE_EXIT_SPEED_RAM_DT, p.LIGHT_BRAKE_SPEED_RAM_DT)
+    self.assertGreater(p.LIGHT_BRAKE_SPEED_RAM_DT, p.LOW_SPEED_BRAKE_SPEED)
+
+  def test_light_request_brakes_as_asked_behind_a_lead(self):
+    for v in (0.7, 1.5, 2.5, 4.4):
+      for a in (-0.26, -0.4, -0.6, -0.69):
+        with self.subTest(v=v, a=a):
+          CI, CC, SP = self._ci(v)
+          seq = self._run(CI, CC, SP, a)
+          self.assertTrue(all(on for on, _ in seq))
+          # The request as it is: not deeper (no -0.3 minimum, no step) and not lighter.
+          self.assertTrue(all(abs(d - a) < 0.006 for _, d in seq))
+
+  def test_unchanged_without_a_lead_at_speed_and_above_the_threshold(self):
+    for v, lead, a in ((2.5, None, -0.6), (4.6, 12.0, -0.6), (15.0, 30.0, -0.6), (2.5, 12.0, -0.24), (2.5, 12.0, 0.0), (2.5, 12.0, 0.3)):
+      with self.subTest(v=v, lead=lead, a=a):
+        CI, CC, SP = self._ci(v, lead=lead)
+        self.assertFalse(any(on for on, _ in self._run(CI, CC, SP, a)))
+
+  def test_ram_hd_unchanged(self):
+    CI, CC, SP = self._ci(2.5, car=CAR.RAM_HD_5TH_GEN)
+    self.assertFalse(any(on for on, _ in self._run(CI, CC, SP, -0.6)))
+
+  def test_no_pulsing_around_the_threshold(self):
+    CI, CC, SP = self._ci(3.0)
+    seq = self._run(CI, CC, SP, -0.26)
+    for a in (-0.24, -0.27, -0.1, -0.26, -0.02, -0.2):
+      seq += self._run(CI, CC, SP, a)
+    self.assertTrue(all(on for on, _ in seq))
+    self.assertTrue(all(d <= 0.0 for _, d in seq))
+    self.assertFalse(any(on for on, _ in self._run(CI, CC, SP, 0.05)))
+    self.assertFalse(any(on for on, _ in self._run(CI, CC, SP, -0.2)))
+    # The speed band has a gap too: on at 9 mph, still on at 11, off above 12.
+    self._run(CI, CC, SP, -0.3, v=4.2)
+    self.assertTrue(all(on for on, _ in self._run(CI, CC, SP, -0.2, v=5.0)))
+    self.assertFalse(any(on for on, _ in self._run(CI, CC, SP, -0.2, v=5.6)))
+
+  def test_never_positive_below_5_mph_and_released_by_a_drive_off(self):
+    CI, CC, SP = self._ci(1.5)
+    self._run(CI, CC, SP, -0.4)
+    seq = self._run(CI, CC, SP, 0.05)
+    self.assertTrue(all(on and abs(d) < 0.006 for on, d in seq))
+    self.assertFalse(any(on for on, _ in self._run(CI, CC, SP, 0.2)))
+
+  def test_short_lead_dropout_keeps_the_brake_a_lost_lead_releases_it(self):
+    CI, CC, SP = self._ci(3.0)
+    self._run(CI, CC, SP, -0.4)
+    self._lead(SP, None)
+    self.assertTrue(all(on for on, _ in self._run(CI, CC, SP, -0.2, n=40)))
+    self.assertFalse(self._run(CI, CC, SP, -0.2, n=30)[-1][0])
+
+  def test_stronger_request_keeps_the_old_minimum_below_5_mph(self):
+    p = CarControllerParams
+    CI, CC, SP = self._ci(1.5)
+    self._run(CI, CC, SP, -0.4)
+    self._run(CI, CC, SP, -1.0)
+    self.assertAlmostEqual(self._run(CI, CC, SP, -0.05)[-1][1], p.LOW_SPEED_BRAKE_DECEL, delta=0.006)
+
+  def test_stop_from_a_light_brake_holds(self):
+    p = CarControllerParams
+    CI, CC, SP = self._ci(1.5)
+    self._run(CI, CC, SP, -0.4)
+    seq = self._run(CI, CC, SP, -0.3, n=600, v=0.0)
+    self.assertTrue(all(on for on, _ in seq))
+    self.assertAlmostEqual(seq[-1][1], p.STOP_HOLD_DECEL_RAM_DT, delta=0.006)
+
+  def test_gas_brake_pedal_and_disengage_release_it(self):
+    for what in ("gas", "brake", "off"):
+      with self.subTest(what=what):
+        CI, CC, SP = self._ci(2.0)
+        self._run(CI, CC, SP, -0.4)
+        self.assertTrue(CI.CC.light_brake)
+        if what == "gas":
+          CI.CS.out.gasPressed = True
+        elif what == "brake":
+          CI.CS.out.brakePressed = True
+        else:
+          CC.longActive = False
+        self.assertFalse(self._run(CI, CC, SP, -0.4)[-1][0])
+        self.assertFalse(CI.CC.light_brake or CI.CC.brake_mode)
+
+
 class TestChryslerRamDTStockAeb(unittest.TestCase):
   """Ram 1500 openpilot long: the DASM's emergency brake request arrives in its own DAS_3 (route 00000d62).
   openpilot reports it as stockAeb and sends no DAS_3 of its own while it lasts; the panda forwards the DASM's."""
