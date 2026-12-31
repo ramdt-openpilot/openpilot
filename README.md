@@ -1,4 +1,6 @@
 > **This branch is an untested public alpha for longitudinal control testing: sunnypilot with longitudinal control added for the Ram 1500 and the 2018-20 Camry with a CAN filter. Read [ALPHA.md](ALPHA.md) before installing.**
+>
+> **Ram 1500 features:** follows, stops and goes in traffic; four follow distances; set speed and car ahead on the truck's dash; waits at a green light until the car ahead moves; a choice of what to do after a stop with no car ahead; and an optional fix for "Steering Assist Temporarily Unavailable" after a tight U-turn. [Full list and status](ALPHA.md#ram-1500-features-at-a-glance).
 
 ![](https://user-images.githubusercontent.com/47793918/233812617-beab2e71-57b9-479e-8bff-c3931347ca40.png)
 

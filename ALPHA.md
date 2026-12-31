@@ -10,6 +10,23 @@ This is sunnypilot with longitudinal control added for these two cars. It isn't 
 
 The car is picked automatically from its fingerprint. If your Ram 1500 isn't recognized, please report that too, with a drive link if you can. Other cars run sunnypilot as it comes in the base.
 
+## Ram 1500 features at a glance
+
+| Feature | Where | Status |
+|---|---|---|
+| Gas and brake by sunnypilot: follows, stops behind traffic and goes again | Settings → Developer → sunnypilot Longitudinal Control (Alpha) | Driven on one truck |
+| Four follow distances, set to match the truck's own cruise | Distance button on the wheel | Driven on one truck |
+| Set speed, car ahead and follow bars on the truck's dash | Automatic | Driven on one truck |
+| Stays stopped at a green light until the car ahead moves | Automatic | New, not road-tested |
+| Choose what happens after a stop with no car ahead: *Model* or *Wait for Me* | Settings → Cruise → Stop With No Car Ahead | *Model* is the default |
+| Eases off for sharp curves | Automatic, from the base build | Can still cut inside on curves |
+| U-Turn Steering Unavailable Fix, with an on-screen message for when steering comes back | Settings → Vehicle, off by default | Three full-lock turns without the fault |
+| Truck's own emergency braking passed through | Automatic | Not proven in a real emergency |
+| Hands control back to the truck if sunnypilot stops sending commands | Automatic | By design |
+| Everything else in sunnypilot, such as choosing the driving model | Settings | From the base build |
+
+The goal is to get this tested on enough trucks to propose it for official sunnypilot. That needs drives from different years and engines, so good drives matter as much as bad ones.
+
 ## Ram 1500 (DT, 2019-24): longitudinal control
 
 Turn on **Settings → Developer → sunnypilot Longitudinal Control (Alpha)** (enable Developer settings first if the panel is hidden).
@@ -22,7 +39,7 @@ Turn on **Settings → Developer → sunnypilot Longitudinal Control (Alpha)** (
 - **Green lights:** stopped behind a car, the truck stays stopped until that car moves, or you press the gas or Resume. *New. On its first road test it let go early after the car ahead had crept up and stopped again; that is fixed here, but the fix is not road-tested yet, so keep your foot ready.*
 - **Steering** first comes on when you pass about 33 mph, then works down to about 9 mph and comes back by itself above that.
 - **U-Turn Steering Unavailable Fix (Ram 1500)** (Settings → Vehicle), *off by default*. On some trucks, pushing the wheel hard against full lock at low speed (a tight U-turn) makes the power steering set a fault: "Steering Assist Temporarily Unavailable", until the truck has been off for a while. With the setting on, sunnypilot stops asking for steering at that moment, which prevents the fault. The cost: steering then stays off until you pass about 33 mph. While steering is waiting for that speed the screen shows "Steering Off: Reach 33 mph to Enable", also at the start of a drive and after Reverse. Road-tested on one truck: three full-lock turns in one drive without that fault. Change it while parked; it applies at the next drive. Without the setting, avoid pushing the wheel hard against the end stop.
-- Tested on a 5.7 Hemi eTorque truck. Other engines get the same torque map and may feel different. It isn't tuned above about 55 mph, so it may feel sluggish there.
+- Tested on a 5.7 Hemi eTorque truck. Other engines get the same torque map and may feel different. It isn't tuned above about 55 mph, so it may feel sluggish there, and it can sit or drift below your set speed even with no car ahead. Press the gas if it does.
 - Ram 2500/3500 (HD) support comes from the base it was built on. It is untouched here and untested by us.
 
 Known issues: **it can roll through or miss stop signs**, even large ones in plain view (seen at night), so be ready to brake at every one; it can cut to the inside of curves and cross the line, mostly in left curves; a lane change out of a merge lane that is ending can carry on across two lanes, so watch it and hold the lane yourself; if "Steering Assist Temporarily Unavailable" stays on after a full-lock turn (see the U-turn setting above), turn the truck off, unplug the comma, wait a minute and restart, and please report whether that cleared it.
