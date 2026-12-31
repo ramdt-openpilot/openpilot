@@ -1,4 +1,4 @@
-> **This branch is an untested public alpha: sunnypilot with added gas and brake control for the Ram 1500 and the 2018-20 Camry with a CAN filter. Read [ALPHA.md](ALPHA.md) before installing.**
+> **This branch is an untested public alpha for longitudinal control testing: sunnypilot with longitudinal control added for the Ram 1500 and the 2018-20 Camry with a CAN filter. Read [ALPHA.md](ALPHA.md) before installing.**
 
 ![](https://user-images.githubusercontent.com/47793918/233812617-beab2e71-57b9-479e-8bff-c3931347ca40.png)
 

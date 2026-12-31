@@ -1,20 +1,20 @@
-# sunnypilot with Ram 1500 + Camry gas and brake: public alpha
+# sunnypilot longitudinal control testing, Ram 1500 + Camry: public alpha
 
 **Untested alpha software.** It has been driven on one Ram 1500 and one 2018 Camry. It may brake late, brake when it shouldn't, or not stop. You are the driver: keep your hands on the wheel, your foot ready, and take over whenever it does something you don't like. Do not use it if you are not prepared to supervise it every second.
 
 Install URL: `installer.comma.ai/ramdt-openpilot/RamCam-alpha` (comma 3X; the device updates itself to AGNOS 20.6 on first boot).
 
-This is sunnypilot with added gas and brake control for these two cars. It isn't an official sunnypilot release, so report problems here and not to them. Built on [sunnypilot](https://github.com/sunnypilot/sunnypilot) and on the Ram HD longitudinal work by `tdb0021` ([tdb0021/sunnypilot](https://github.com/tdb0021/sunnypilot), branch `ram-hd-chronos`). MIT licensed, like openpilot.
+This is sunnypilot with longitudinal control added for these two cars. It isn't an official sunnypilot release, so report problems here and not to them. Built on [sunnypilot](https://github.com/sunnypilot/sunnypilot) and on the Ram HD longitudinal work by `tdb0021` ([tdb0021/sunnypilot](https://github.com/tdb0021/sunnypilot), branch `ram-hd-chronos`). MIT licensed, like openpilot.
 
 **This build updates itself** when the comma is parked on Wi-Fi, and the new version starts at the next restart. The version you're on is shown in Settings → Software. Check the place where you heard about this build before driving. If there's a STOP message, turn off **sunnypilot Longitudinal Control (Alpha)** while parked, and the car's own cruise takes over again.
 
 The car is picked automatically from its fingerprint. If your Ram 1500 isn't recognized, please report that too, with a drive link if you can. Other cars run sunnypilot as it comes in the base.
 
-## Ram 1500 (DT, 2019-24): sunnypilot gas and brake
+## Ram 1500 (DT, 2019-24): longitudinal control
 
 Turn on **Settings → Developer → sunnypilot Longitudinal Control (Alpha)** (enable Developer settings first if the panel is hidden).
 
-- **The truck's own emergency braking is passed through by design, but don't count on it.** It has only been checked against one recorded event, never in a real emergency with sunnypilot driving. If it fires, its brake command is meant to go straight through. sunnypilot gas/brake then switches off and waits for Resume, while steering stays on. If sunnypilot stops sending commands, control is handed back to the truck.
+- **The truck's own emergency braking is passed through by design, but don't count on it.** It has only been checked against one recorded event, never in a real emergency with sunnypilot driving. If it fires, its brake command is meant to go straight through. Longitudinal control then switches off and waits for Resume, while steering stays on. If sunnypilot stops sending commands, control is handed back to the truck.
 - **Dash:** the cluster shows the engaged state, set speed, a lead car and the follow bars.
 - **Follow distance:** the wheel's distance button picks one of four gaps: Aggressive, Standard Close, Standard, Relaxed.
 - **Stop With No Car Ahead** (Settings → Cruise): *Model* lets the driving model decide when to go at stop signs and lights; *Wait for Me* waits for you (Resume or gas) after every full stop with no car ahead.
@@ -34,7 +34,7 @@ Only for Camrys with a radar CAN filter (a white or grey panda with SmartDSU fir
 Opt in over SSH, with the car off:
 
 ```
-touch /data/toyota_long_on     # sunnypilot gas and brake (with the Longitudinal toggle on)
+touch /data/toyota_long_on     # longitudinal control (with the Longitudinal toggle on)
 touch /data/toyota_radar_on    # optional: use the Camry radar's lead targets
 touch /data/toyota_bsm_on      # optional: blind-spot polling for cars that only report it on request
 ```
