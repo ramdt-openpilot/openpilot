@@ -1,4 +1,4 @@
-> **This branch is an untested public alpha of openpilot longitudinal control for the Ram 1500 and the 2018-20 Camry with a CAN filter. Read [ALPHA.md](ALPHA.md) before installing.**
+> **This branch is an untested public alpha: sunnypilot with added gas and brake control for the Ram 1500 and the 2018-20 Camry with a CAN filter. Read [ALPHA.md](ALPHA.md) before installing.**
 
 ![](https://user-images.githubusercontent.com/47793918/233812617-beab2e71-57b9-479e-8bff-c3931347ca40.png)
 
@@ -16,6 +16,8 @@ https://docs.sunnypilot.ai/ is your one stop shop for everything from features t
 First, check out this list of items you'll need to [get started](https://community.sunnypilot.ai/t/getting-started-using-sunnypilot-in-your-supported-car/251).
 
 ## Installation
+**For this alpha, enter `installer.comma.ai/ramdt-openpilot/RamCam-alpha` and follow [ALPHA.md](ALPHA.md).** The links below are for official sunnypilot releases, which don't include it.
+
 Next, refer to the sunnypilot community forum for [installation instructions](https://community.sunnypilot.ai/t/read-before-installing-sunnypilot/254), as well as a complete list of [Recommended Branch Installations](https://community.sunnypilot.ai/t/recommended-branch-installations/235).
 
 ## 🎆 Pull Requests
