@@ -34,16 +34,18 @@ def green_behind_lead(CP, hold=True, lead_go_at=3.0, gap=4.7, green_at=1.5, t_en
 
 
 class TestLeadGoHoldPlanner:
-  def test_ram_waits_for_the_lead_then_goes(self):
-    rows = green_behind_lead(make_cp("chrysler", "RAM_1500_5TH_GEN"))
+  @pytest.mark.parametrize("gap", [4.7, 7.5])
+  def test_ram_waits_for_the_lead_then_goes(self, gap):
+    rows = green_behind_lead(make_cp("chrysler", "RAM_1500_5TH_GEN"), gap=gap)
     assert all(stop and a <= 0.0 for t, a, stop, _ in rows if 0.6 < t < 3.0)
     go = next(t for t, a, stop, _ in rows if t >= 3.0 and not stop)
     assert go - 3.0 < 0.6  # soon after the lead starts
     assert rows[-1][1] > 0.3 and not rows[-1][2]
 
   def test_without_the_hold_it_goes_first(self):
-    # what the truck did on that route: guards that the test above reproduces the problem
-    rows = green_behind_lead(make_cp("chrysler", "RAM_1500_5TH_GEN"), hold=False)
+    # guards that the test above reproduces the problem. Since v2027.001.000 sunnypilot's own MPC ignores the model's
+    # forecast within about 6 m of a standing lead, so the 4.7 m of that route no longer shows it; 7.5 m still does.
+    rows = green_behind_lead(make_cp("chrysler", "RAM_1500_5TH_GEN"), hold=False, gap=7.5)
     assert any(a > 0.1 and not stop for t, a, stop, _ in rows if 1.5 < t < 3.0)
 
   @pytest.mark.parametrize("brand,name", [("toyota", "TOYOTA_CAMRY"), ("chrysler", "RAM_HD_5TH_GEN")])

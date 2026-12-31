@@ -241,8 +241,9 @@ class PlannerSm(dict):
                left_bs=False, e2e=0.7):
     super().__init__()
     for s in ('carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'carControl', 'liveMapDataSP',
-              'carStateSP', 'gpsLocation', 'gpsLocationExternal', 'vehicleParameters'):
+              'carStateSP', 'gpsLocation', 'gpsLocationExternal', 'vehicleParameters', 'radarTracks'):
       self[s] = messaging.new_message(s).__getattr__(s)
+    self.logMonoTime = dict.fromkeys(self, 0)
     self.v_ego = v_ego
     cs = self['carState']
     cs.vEgo, cs.vCruise, cs.vCruiseCluster = v_ego, v_cruise_kph, v_cruise_kph

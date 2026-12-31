@@ -50,8 +50,7 @@ def apply_inpath_radar_flag(CP, CP_SP, flag_path: str = TOYOTA_RADAR_FLAG) -> bo
 
 def enhanced_bsm_options(params_list: list, flag_path: str = TOYOTA_BSM_FLAG) -> list:
   """Add the ToyotaEnhancedBsm option for opendbc when the owner's flag file is present. opendbc applies it to
-  Toyotas only (and never to SecOC cars), so this is harmless on the Ram."""
-  params_list = [p for p in params_list if "ToyotaEnhancedBsm" not in p]
+  Toyotas only (and never to SecOC cars), so this is harmless on the Ram. Without the file the on-screen toggle decides."""
   if os.path.exists(flag_path):
-    params_list.append({"ToyotaEnhancedBsm": "1"})
+    params_list = [p for p in params_list if "ToyotaEnhancedBsm" not in p] + [{"ToyotaEnhancedBsm": "1"}]
   return params_list

@@ -16,6 +16,7 @@ from openpilot.common.simple_kalman import KF1D
 from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
+from opendbc.sunnypilot.car.toyota.values import CUT_IN_TRACK_ID_BASE
 
 
 # Default lead acceleration decay set to 50% at 1s
@@ -222,7 +223,8 @@ class RadarD:
       self.v_ego_hist.append(self.v_ego)
       self.last_v_ego_frame = sm.recv_frame['carState']
 
-    ar_pts = {pt.trackId: [pt.dRel, pt.yRel, pt.vRel] for pt in rr.points}
+    # side-lane cars (Camry) are for the cut-in slowdown only, never a lead
+    ar_pts = {pt.trackId: [pt.dRel, pt.yRel, pt.vRel] for pt in rr.points if pt.trackId < CUT_IN_TRACK_ID_BASE}
 
     # *** remove missing points from meta data ***
     for ids in list(self.tracks.keys()):

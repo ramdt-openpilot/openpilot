@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import sys
 import os
 import re
 import datetime
@@ -18,6 +19,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import AGNOS, HARDWARE
 from openpilot.common.version import SP_BRANCH_MIGRATIONS
+from openpilot.sunnypilot.common.codename import with_codename
 
 LOCK_FILE = os.getenv("UPDATER_LOCK_FILE", "/tmp/safe_staging_overlay.lock")
 STAGING_ROOT = os.getenv("UPDATER_STAGING_ROOT", "/data/safe_staging")
@@ -193,7 +195,7 @@ def finalize_update() -> None:
 
 
 def handle_agnos_update() -> None:
-  from openpilot.common.hardware.comma.agnos import flash_agnos_update, get_target_slot_number
+  from openpilot.common.hardware.comma.agnos import AGNOS_MANIFEST_FILE, AGNOS_TICI_MANIFEST_FILE, flash_agnos_update, get_target_slot_number
 
   cur_version = HARDWARE.get_os_version()
   updated_version = run(["bash", "-c", r"unset AGNOS_VERSION && source launch_env.sh && \
@@ -208,7 +210,8 @@ def handle_agnos_update() -> None:
 
   cloudlog.info(f"Beginning background installation for AGNOS {updated_version}")
 
-  manifest_path = os.path.join(OVERLAY_MERGED, "openpilot/system/hardware/comma/agnos.json")
+  manifest_file = AGNOS_TICI_MANIFEST_FILE if HARDWARE.get_device_type() == "tici" else AGNOS_MANIFEST_FILE
+  manifest_path = os.path.join(OVERLAY_MERGED, manifest_file)
   if not os.path.isfile(manifest_path):  # releases before the openpilot/ move
     manifest_path = os.path.join(OVERLAY_MERGED, "system/hardware/tici/agnos.json")
   target_slot_number = get_target_slot_number()
@@ -293,7 +296,7 @@ class Updater:
         branch = self.get_branch(basedir)
         commit = self.get_commit_hash(basedir)[:7]
         with open(os.path.join(basedir, "openpilot", "sunnypilot", "common", "version.h")) as f:
-          version = f.read().split('"')[1]
+          version = with_codename(f.read().split('"')[1], basedir)
 
         commit_unix_ts = run(["git", "show", "-s", "--format=%ct", "HEAD"], basedir).rstrip()
         dt = datetime.datetime.fromtimestamp(int(commit_unix_ts))
@@ -378,6 +381,7 @@ class Updater:
       ["git", *nolfs, "reset", "--hard"],
       ["git", "clean", "-xdff"],
       ["git", "submodule", "sync"],
+      ["git", "-c", "remote.origin.fetch=^refs/heads/*", "submodule", "update", "--init", "--depth", "1", "--", "tinygrad_repo"],
       ["git", "submodule", "update", "--init", "--recursive"],
       ["git", "submodule", "foreach", "--recursive", "git", "reset", "--hard"],
     ]
@@ -400,11 +404,13 @@ class Updater:
 
 
 def main() -> None:
+  # own process group, so manager also stops git gc's children
+  os.setpgrp()
   params = Params()
 
   if params.get_bool("DisableUpdates"):
     cloudlog.warning("updates are disabled by the DisableUpdates param")
-    exit(0)
+    sys.exit(0)
 
   with open(LOCK_FILE, 'w') as ov_lock_fd:
     try:

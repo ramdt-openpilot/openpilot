@@ -4,7 +4,7 @@ from opendbc.car import Bus
 from opendbc.car.structs import RadarData
 from opendbc.car.toyota.values import CAR, DBC, ToyotaFlags
 from opendbc.car.interfaces import RadarInterfaceBase
-from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
+from opendbc.sunnypilot.car.toyota.values import CUT_IN_TRACK_ID_BASE, ToyotaFlagsSP
 
 # TSS-P Camry (no 0x210 track list): the radar's own in-path target, 0x680 on bus 1 at 10 Hz, little-endian.
 # Validated against the camera lead on the owner's 2018 Camry (4 drives): distance from the front bumper,
@@ -26,6 +26,11 @@ INPATH_TIMEOUT = 0.35       # s without a valid frame: drop the point
 INPATH_JUMP = 3.0           # m between frames: a different target, new track
 INPATH_MAX_VREL = 30.0      # m/s
 
+# 0x682 / 0x684: left lane, near / ahead; 0x683 / 0x685: right lane. Same layout. Bits 0-5 are the radar's own id for a car and
+# stay with it when it moves from a side slot to the in-path one, so a car cutting in is one track all the way.
+RADAR_CAR_ADDRS = range(0x680, 0x686)
+RADAR_CAR_JUMP = 4.0        # m between frames: the radar gave the id to another car
+
 
 def decode_inpath(dat: bytes):
   r = int.from_bytes(dat[:8].ljust(8, b'\x00'), 'little')
@@ -36,6 +41,10 @@ def decode_inpath(dat: bytes):
   y_rel = (lat - 2048 if lat & 0x400 else lat) * 0.015   # neighbouring lanes sit at 3.4 m; camera lead fit 0.0150-0.0152 (d98)
   v_target = (((r >> 31) & 0x7FF) - 1024) * 0.075
   return d_rel, y_rel, v_target
+
+
+def decode_radar_id(dat: bytes) -> int:
+  return dat[0] & 0x3F
 
 
 def decode_speed(dat: bytes) -> float:
@@ -89,6 +98,8 @@ class RadarInterface(RadarInterfaceBase):
 
     self.inpath = uses_inpath_target(CP, CP_SP)
     self.targets = {INPATH_ADDR: _Target(), NEXT_ADDR: _Target()}
+    self.radar_cars: dict[int, tuple[int, float, float, float, float]] = {}   # radar id -> track id, time, dRel, yRel, speed
+    self.radar_car_cnt = 0
     self.ego_speed = 0.0
     self.ego_speed_t = -1.0
     self.inpath_now: float | None = None
@@ -106,6 +117,8 @@ class RadarInterface(RadarInterfaceBase):
       for addr, dat, src in frames:
         if src == 1 and addr in self.targets:
           self._inpath_frame(addr, now, decode_inpath(dat))
+        if src == 1 and addr in RADAR_CAR_ADDRS:
+          self._radar_car_frame(now, decode_radar_id(dat), decode_inpath(dat))
         elif src == 0 and addr == SPEED_ADDR and len(dat) >= 7:
           self.ego_speed = decode_speed(dat)
           self.ego_speed_t = now
@@ -125,8 +138,35 @@ class RadarInterface(RadarInterfaceBase):
       pt = self._inpath_point(tg)
       if pt is not None:
         pts.append(pt)
-    ret.points = pts
+    ret.points = pts + self._radar_car_points()
     return ret
+
+  def _radar_car_frame(self, t, radar_id, meas):
+    if meas is None:
+      return
+    d_rel, y_rel, v_target = meas
+    old = self.radar_cars.get(radar_id)
+    if old is None or t - old[1] > INPATH_TIMEOUT or abs(d_rel - old[2]) > RADAR_CAR_JUMP:
+      self.radar_car_cnt += 1
+      track_id = CUT_IN_TRACK_ID_BASE + self.radar_car_cnt
+    else:
+      track_id = old[0]
+    self.radar_cars[radar_id] = (track_id, t, d_rel, y_rel, v_target)
+
+  def _radar_car_points(self):
+    now = self.inpath_now
+    if now is None:
+      return []
+    self.radar_cars = {k: c for k, c in self.radar_cars.items() if now - c[1] <= INPATH_TIMEOUT}
+    if self.ego_speed_t < 0 or now - self.ego_speed_t >= SPEED_TIMEOUT:
+      return []
+    pts = []
+    for track_id, _, d_rel, y_rel, v_target in self.radar_cars.values():
+      pt = RadarData.RadarPoint()
+      pt.trackId, pt.dRel, pt.yRel = track_id, d_rel, y_rel
+      pt.vRel = max(-INPATH_MAX_VREL, min(INPATH_MAX_VREL, v_target - self.ego_speed))
+      pts.append(pt)
+    return pts
 
   def _inpath_frame(self, addr, t, meas):
     tg = self.targets[addr]

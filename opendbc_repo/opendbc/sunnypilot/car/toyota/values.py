@@ -15,8 +15,13 @@ class ToyotaFlagsSP(IntFlag):
   STOCK_LONGITUDINAL = 8
   STOP_AND_GO_HACK = 16
   TSS2_SMOOTH = 32
-  INPATH_RADAR_TARGET = 64  # set by openpilot (owner opt-in): read the TSS-P radar's single in-path target, 0x680
-  ENHANCED_BSM = 128  # sunnypilot/opendbc#502 uses 64; moved here because 64 is the in-path radar flag in this fork
+  ENHANCED_BSM = 64
+  INPATH_RADAR_TARGET = 128  # set by openpilot (owner opt-in): read the TSS-P radar's single in-path target, 0x680
+
+
+# Camry in-path radar: every car the radar follows, side lanes included, is also published in radarTracks with track ids
+# from here up. radard leaves them out of lead matching; only the cut-in slowdown (camry_cut_in.py) reads them.
+CUT_IN_TRACK_ID_BASE = 1 << 40
 
 
 # kiBP, kiV for the PCM accel PID with TSS2_SMOOTH

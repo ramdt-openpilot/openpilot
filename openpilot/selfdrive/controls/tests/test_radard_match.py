@@ -37,3 +37,30 @@ class TestMatch:
     # stationary point well off the camera's speed
     t = {1: track(40., .0, 0., V_EGO)}
     assert match_vision_to_track(V_EGO, lead(40., .0, 20.), t) is None
+
+
+def test_side_lane_cars_never_reach_lead_matching():
+  from opendbc.sunnypilot.car.toyota.values import CUT_IN_TRACK_ID_BASE
+  from openpilot.cereal import log
+  from openpilot.selfdrive.controls.radard import RadarD
+
+  class SM(dict):
+    seen = {'modelV2': True}
+    recv_frame = {'carState': 1}
+    logMonoTime = {'modelV2': 0}
+
+    def all_checks(self):
+      return True
+
+  model = log.Event.new_message().init('modelV2')
+  sm = SM(carState=SimpleNamespace(vEgo=2.0), modelV2=model)  # low speed: radard takes any near point in our path as a lead
+  points = [SimpleNamespace(trackId=CUT_IN_TRACK_ID_BASE + 3, dRel=8.0, yRel=0.2, vRel=0.0)]
+  for _ in range(2):
+    model.init('leadsV3', 2)
+  rd = RadarD(SimpleNamespace(brand="toyota", flags=0), SimpleNamespace(flags=0))
+  errors = log.RadarState.new_message().radarErrors
+  rd.update(sm, SimpleNamespace(points=points, errors=errors))
+  assert not rd.tracks and not rd.radar_state.leadOne.present
+  points[0].trackId = 3
+  rd.update(sm, SimpleNamespace(points=points, errors=errors))
+  assert rd.radar_state.leadOne.present

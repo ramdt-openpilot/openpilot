@@ -11,7 +11,7 @@ def run_cruise(mode, v_cruise, v_ego, t_end):
   """Cruise law from 0 accel toward a set speed far above, speed held: the accel it builds up to after t_end."""
   a = 0.0
   for _ in range(int(t_end / DT_MDL)):
-    a = get_cruise_accel(v_cruise, v_ego, a, a, DT_MDL, None, CamryDriveMode.j_cruise_up(mode, v_ego))
+    a = get_cruise_accel(v_cruise, v_ego, a, a, DT_MDL, j_up=CamryDriveMode.j_cruise_up(mode, v_ego))
   return a
 
 
@@ -89,8 +89,8 @@ class TestCamryDriveMode:
     for v in (10.0, 25.0):
       a_n = a_s = 1.0
       for _ in range(int(0.5 / DT_MDL)):
-        a_n = get_cruise_accel(v - 5.0, v, a_n, a_n, DT_MDL, None, None)
-        a_s = get_cruise_accel(v - 5.0, v, a_s, a_s, DT_MDL, None, CamryDriveMode.j_cruise_up(SPORT, v))
+        a_n = get_cruise_accel(v - 5.0, v, a_n, a_n, DT_MDL)
+        a_s = get_cruise_accel(v - 5.0, v, a_s, a_s, DT_MDL, j_up=CamryDriveMode.j_cruise_up(SPORT, v))
       assert a_n == a_s
 
   def test_mode_order_from_a_stop(self):
@@ -100,7 +100,7 @@ class TestCamryDriveMode:
       dm = CamryDriveMode(DT_MDL)
       a = 0.0
       for _ in range(int(0.5 / DT_MDL)):
-        a_cruise = get_cruise_accel(40.0, 2.0, a, a, DT_MDL, None, CamryDriveMode.j_cruise_up(mode, 2.0))
+        a_cruise = get_cruise_accel(40.0, 2.0, a, a, DT_MDL, j_up=CamryDriveMode.j_cruise_up(mode, 2.0))
         a = dm.limit(mode, 2.0, a_cruise, a)
       res[mode] = a
     assert res[ECO] <= res[NORMAL] < res[SPORT]

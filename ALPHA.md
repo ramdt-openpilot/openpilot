@@ -1,14 +1,21 @@
 # sunnypilot longitudinal control testing, Ram 1500 + Camry: public alpha
 
-**Untested alpha software.** It has been driven on one Ram 1500 and one 2018 Camry. It may brake late, brake when it shouldn't, or not stop. You are the driver: keep your hands on the wheel, your foot ready, and take over whenever it does something you don't like. Do not use it if you are not prepared to supervise it every second.
+**Untested alpha software.** Earlier versions have been driven on one Ram 1500 and one 2018 Camry. **This version (Green Goblin) moved to sunnypilot's newest base, 2027.001.000, and has not been road-tested yet.** It may brake late, brake when it shouldn't, or not stop. You are the driver: keep your hands on the wheel, your foot ready, and take over whenever it does something you don't like. Do not use it if you are not prepared to supervise it every second.
 
-Install URL: `installer.comma.ai/ramdt-openpilot/RamCam-alpha` (comma 3X or comma four; the device updates itself to AGNOS 20.6 on first boot).
+Install URL: `installer.comma.ai/ramdt-openpilot/RamCam-alpha` (the device updates its own operating system, AGNOS, on first boot).
 
-**Devices:** all our driving so far was on a comma 3X. The comma four uses the same driving code and has the settings below on its own menu, but *nobody has tested this build on one yet*. The original comma three isn't supported: this version of the software no longer runs on it.
+**Devices:** comma 3X, comma four and the original comma three. This version starts and runs on a parked comma 3X. *Nobody has tested it on a comma four or a comma three yet.*
+
+**On an original comma three,** please test it parked first:
+
+- **Install it only with Uninstall and the URL above.** Don't point an existing install at this branch over SSH: an older fork's own updater could write the comma 3X's startup files, and those brick a comma three.
+- Expect a long first start on Wi-Fi and power. It updates the operating system and the panda firmware inside the comma.
+- Before driving, check that it starts, shows the road camera, recognizes the vehicle and has no errors. Report what you see either way.
+- The comma three support itself is sunnypilot's, and it's only days old. The panda firmware for it is rebuilt here with the Ram and Camry safety code, and hasn't run on a real comma three.
 
 This is sunnypilot with longitudinal control added for these two cars. It isn't an official sunnypilot release, so report problems here and not to them. Built on [sunnypilot](https://github.com/sunnypilot/sunnypilot) and on the Ram HD longitudinal work by `tdb0021` ([tdb0021/sunnypilot](https://github.com/tdb0021/sunnypilot), branch `ram-hd-chronos`). MIT licensed, like openpilot.
 
-**This build updates itself** when the comma is parked on Wi-Fi, and the new version starts at the next restart. The version you're on is shown in Settings → Software. Check the place where you heard about this build before driving. If there's a STOP message, turn off **sunnypilot Longitudinal Control (Alpha)** while parked, and the car's own cruise takes over again.
+**This build updates itself** when the comma is parked on Wi-Fi, and the new version starts at the next restart. The version you're on is shown in Settings → Software, with the build's code name (this one is **Green Goblin**). Check the place where you heard about this build before driving. If there's a STOP message, turn off **sunnypilot Longitudinal Control (Alpha)** while parked, and the car's own cruise takes over again.
 
 The car is picked automatically from its fingerprint. If your Ram 1500 isn't recognized, please report that too, with a drive link if you can. Other cars run sunnypilot as it comes in the base.
 
@@ -57,14 +64,17 @@ Opt in over SSH, with the car off:
 ```
 touch /data/toyota_long_on     # longitudinal control (with the Longitudinal toggle on)
 touch /data/toyota_radar_on    # optional: use the Camry radar's lead targets
-touch /data/toyota_bsm_on      # optional: blind-spot polling for cars that only report it on request
+touch /data/toyota_bsm_on      # optional: blind-spot polling for cars that only report it on request (or use the toggle under Settings, Vehicle)
 ```
 
 Remove a file (`rm /data/toyota_long_on`) to switch that part off again.
 
 - Brakes harder than it asks, to make up for Toyota cruise only delivering about 70% of a brake request, with a 0.8 s delay. Toyota's cruise still won't brake harder than about −2 m/s².
 - Earlier, steadier braking for a car slowing ahead and for stops the model has planned (red lights, stop signs).
-- Keeps braking for a slowing car if the radar loses it for a moment and the camera still sees it. *New, not road-tested.*
+- Keeps braking for a slowing car if the radar loses it for a moment and the camera still sees it. Below about 34 mph it comes off the gas sooner when the car ahead slows. *New, not road-tested.*
+- With the radar option on, eases off early for a car cutting in from the next lane. *New, barely tested.*
+- **Holds your set speed on open road** above about 40 mph instead of drifting down with the driving model, and slows by itself for bends and off-ramps. *New, not road-tested: keep your foot over the brake on ramps.*
+- Relaxed keeps a longer gap than Standard.
 - Creeps up in queues, keeping the gap it pulled up with. If it stopped about 30-52 feet back behind a car, it closes up to about 20 feet at walking pace. Holds at a stop if you engage while stopped.
 - **Below 28 mph with the Stalk** (Settings → Cruise): with the car's cruise at its 28 mph floor, stalk down sets sunnypilot's own speed below 28.
 - Acceleration follows the car's Eco / Normal / Sport button. Normal is kept gentle so the engine doesn't rev high (*new, not road-tested*); use Sport or the gas pedal to merge.

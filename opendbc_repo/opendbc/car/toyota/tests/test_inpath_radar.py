@@ -5,11 +5,12 @@ camera lead (x, yRel = -y, closing speed) at the same times. Distances and speed
 """
 import csv
 import os
+from types import SimpleNamespace
 
 from opendbc.car.toyota.interface import CarInterface
 from opendbc.car.toyota.radar_interface import RadarInterface, decode_inpath, uses_inpath_target
 from opendbc.car.toyota.values import CAR
-from opendbc.sunnypilot.car.toyota.values import ToyotaFlagsSP
+from opendbc.sunnypilot.car.toyota.values import CUT_IN_TRACK_ID_BASE, ToyotaFlagsSP
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "data", "camry_inpath_680_d71.csv")
 RADAR_TO_CAMERA = 1.52
@@ -56,7 +57,8 @@ def run(ri, frames, seconds, speed_frames=None, next_frames=None, next_first=Fal
       batch.append((0xB4, spd.pop(0)[1], 0))
     rd = ri.update([(int(t * 1e9), batch)])
     if rd is not None:
-      out.append((t, rd))
+      # lead points only; TestSideLaneCars has the others
+      out.append((t, SimpleNamespace(points=[p for p in rd.points if p.trackId < CUT_IN_TRACK_ID_BASE])))
   return out
 
 
@@ -187,3 +189,47 @@ class TestInpathRadar:
     ids_after = {rd.points[0].trackId for t, rd in out if t > 1.25 and rd.points}
     nxt_ids = {p.trackId for t, rd in out for p in list(rd.points)[1:]}
     assert ids_after and not (ids_after & ids_before) and not (ids_after & nxt_ids)
+
+
+class TestSideLaneCars:
+  """0x680-0x685 as cars for the cut-in slowdown: one track id from the side slot to the in-path one, apart from the lead points."""
+
+  @staticmethod
+  def side(rd):
+    return [p for p in rd.points if p.trackId >= CUT_IN_TRACK_ID_BASE]
+
+  @staticmethod
+  def frame(radar_id, d_rel, y_rel, v=20.0):
+    dat = bytearray(encode_inpath(d_rel, y_rel, v_target=v))
+    dat[0] = (dat[0] & 0xC0) | radar_id
+    return bytes(dat)
+
+  def feed(self, frames, seconds, speed=20.0):
+    ri, out, pending = RadarInterface(*make_params()), [], sorted(frames, key=lambda f: f[0])
+    for k in range(int(seconds * 100)):
+      t = k * 0.01
+      batch = [(0xB4, encode_speed(speed), 0)]
+      while pending and pending[0][0] <= t:
+        _, addr, dat = pending.pop(0)
+        batch.append((addr, dat, 1))
+      rd = ri.update([(int(t * 1e9), batch)])
+      if rd is not None:
+        out.append((t, rd))
+    return out
+
+  def test_same_car_keeps_its_id_from_side_to_in_path(self):
+    fr = [(0.1 * i, 0x682 if i < 10 else 0x680, self.frame(9, 20.0, 3.3 - 0.15 * i, 18.0)) for i in range(20)]
+    seen = [self.side(rd) for _, rd in self.feed(fr, 2.0)]
+    assert {p.trackId for s in seen for p in s} == {CUT_IN_TRACK_ID_BASE + 1}
+    assert all(abs(p.vRel + 2.0) < 0.1 for s in seen for p in s)
+    assert abs(seen[2][0].yRel - 3.3) < 0.2  # left positive
+
+  def test_reused_id_and_lost_car(self):
+    fr = [(0.1 * i, 0x683, self.frame(4, 15.0 if i < 5 else 40.0, -3.3)) for i in range(10)]
+    out = self.feed(fr, 2.0)
+    assert {p.trackId - CUT_IN_TRACK_ID_BASE for _, rd in out for p in self.side(rd)} == {1, 2}
+    assert not self.side(out[-1][1])  # gone after the timeout
+
+  def test_side_cars_do_not_change_the_lead_points(self):
+    fr = [(0.1 * i, 0x685, self.frame(4, 15.0, -3.3)) for i in range(10)]
+    assert all(len(rd.points) == len(self.side(rd)) for _, rd in self.feed(fr, 1.0))
