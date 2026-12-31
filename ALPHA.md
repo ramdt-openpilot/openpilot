@@ -54,9 +54,9 @@ Known issues: stops with no car ahead can end a few metres short of the line (th
 Your drives are what improves this, so please report anything odd. Good drives help too.
 
 1. **When it happens, tap the bookmark on the comma's screen.** It marks that moment in the drive's log.
-2. **Within 3 days,** open the drive in [comma connect](https://connect.comma.ai) and upload all of its logs. Without comma prime, connect only keeps drives for 3 days.
-3. **Set the drive to public and copy its link.**
-4. **Send the link** with the [drive report form](https://github.com/ramdt-openpilot/openpilot/issues/new?template=drive_report.yml), or post it where you heard about this build. Say roughly when it happened and what you expected.
+2. **Within 3 days,** open the drive in [comma connect](https://connect.comma.ai) (without comma prime it only keeps drives that long). Under **Files**, on the **All logs** line, press **upload ... logs**. The comma has to be on and on Wi-Fi. "All files" isn't needed.
+3. Under **More info**, turn on **Preserved** (keeps the drive from being deleted, up to 10 without prime) and **Public access**.
+4. **Copy the page's address and send it** with the [drive report form](https://github.com/ramdt-openpilot/openpilot/issues/new?template=drive_report.yml), or post it where you heard about this build. Say roughly when it happened and what you expected.
 
 **Before you make a drive public:** anyone with the link can see its video, its GPS track (which can include your home) and the vehicle's VIN. The report form is public too. If you'd rather not share that, describe what happened without a link.
 
